@@ -494,15 +494,13 @@ class HypothesisAgent(Agent):
         if existing and existing.accuracy >= 1.0 and existing.observation_count == len(observations):
             return
 
-        # Format observations for the LLM — include the grid once
+        # Format observations for the LLM — include grid with each observation
         obs_parts = []
-        if observations:
-            obs_parts.append("GRID (before first observation):")
-            obs_parts.append(_format_grid_compact(observations[0].state_before))
-            obs_parts.append("")
-
-        for obs in observations:
+        for i, obs in enumerate(observations):
+            obs_parts.append(f"--- Observation {i + 1} ---")
             obs_parts.append(_format_observation_for_llm(obs.state_before, obs.action, obs.state_after))
+            obs_parts.append(f"Grid before action:")
+            obs_parts.append(_format_grid_compact(obs.state_before))
         obs_text = "\n\n".join(obs_parts)
 
         current_code = existing.source_code if existing else "None — first attempt."
