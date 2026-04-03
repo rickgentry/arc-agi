@@ -92,7 +92,11 @@ def _format_observation_for_llm(
     action: str,
     state_after: HGameState,
 ) -> str:
-    """Format an observation as text for the LLM synthesis prompt."""
+    """Format an observation as text for the LLM synthesis prompt.
+
+    Includes grid context around objects so the LLM can discover
+    which cell values are walkable vs blocking.
+    """
     lines = [f"Action: {action}"]
     lines.append(f"Counter: {state_before.counter} -> {state_after.counter}")
 
@@ -105,15 +109,30 @@ def _format_observation_for_llm(
         row_delta = obj_after.row - obj_before.row
         col_delta = obj_after.col - obj_before.col
         if row_delta != 0 or col_delta != 0:
+            # Show what grid values are at source and destination
+            src_cell = state_before.cell_at(obj_before.row, obj_before.col)
+            dst_cell = state_before.cell_at(obj_after.row, obj_after.col)
             lines.append(
                 f"  {obj_before.object_id} (color {obj_before.color}): "
                 f"moved from ({obj_before.row},{obj_before.col}) to ({obj_after.row},{obj_after.col}) "
-                f"[delta: row={row_delta:+d}, col={col_delta:+d}]"
+                f"[delta: row={row_delta:+d}, col={col_delta:+d}] "
+                f"[grid at src: {src_cell}, grid at dst: {dst_cell}]"
             )
         else:
+            # Show surrounding cells to help understand blocking
+            r, c = obj_before.row, obj_before.col
+            nearby = {
+                "here": state_before.cell_at(r, c),
+                "above": state_before.cell_at(r - 5, c),
+                "below": state_before.cell_at(r + 5, c),
+                "left": state_before.cell_at(r, c - 5),
+                "right": state_before.cell_at(r, c + 5),
+            }
+            nearby_str = ", ".join(f"{k}={v}" for k, v in nearby.items() if v != -1)
             lines.append(
                 f"  {obj_before.object_id} (color {obj_before.color}): "
-                f"stayed at ({obj_before.row},{obj_before.col})"
+                f"stayed at ({obj_before.row},{obj_before.col}) "
+                f"[nearby grid values: {nearby_str}]"
             )
 
     for obj_after in state_after.objects:
