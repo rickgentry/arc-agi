@@ -31,7 +31,7 @@ COLORS = {
 }
 
 
-def render_grid(grid: list[list[int]], max_rows: int = 30, max_cols: int = 40) -> str:
+def render_grid(grid: list[list[int]], max_rows: int = 64, max_cols: int = 64) -> str:
     """Render a grid as colored terminal output, cropped to active region."""
     if not grid or not grid[0]:
         return "  (empty grid)"

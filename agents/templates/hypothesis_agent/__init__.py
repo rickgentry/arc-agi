@@ -28,9 +28,22 @@ ACTION_NAME_MAP = {
 
 
 def _action_name_to_game_action(name: str) -> GameAction:
+    """Convert an action name string to a GameAction enum value.
+
+    Handles LLM responses that include extra text after the action name,
+    e.g. "ACTION1 - Start with ACTION1 to observe..."
+    """
     normalized = name.upper().strip()
     if normalized in ACTION_NAME_MAP:
         return ACTION_NAME_MAP[normalized]
+    # Try extracting just the first word (e.g. "ACTION1 - explanation..." -> "ACTION1")
+    first_word = normalized.split()[0].rstrip(".,;:-") if normalized else ""
+    if first_word in ACTION_NAME_MAP:
+        return ACTION_NAME_MAP[first_word]
+    # Try finding any action name anywhere in the string
+    for action_name in ACTION_NAME_MAP:
+        if action_name in normalized:
+            return ACTION_NAME_MAP[action_name]
     raise ValueError(f"Unknown action name: {name}")
 
 
