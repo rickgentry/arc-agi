@@ -47,7 +47,8 @@ class GameState:  # frozen — NEVER mutate
     counter: int
 
     def get_object(object_id: str) -> Object | None
-    def with_object(updated_obj: Object) -> GameState  # replace one object
+    def with_object(updated_obj: Object) -> GameState  # replace one object by ID
+    def with_objects(objects: list[Object]) -> GameState  # replace ALL objects
     def with_counter(counter: int) -> GameState
     def cell_at(row, col) -> int          # -1 if out of bounds
 ```
@@ -90,7 +91,7 @@ IMPORTANT: If you see a RUNTIME ERROR like "'Object' object has no attribute 'x'
 your code used a wrong attribute or method name. The ONLY valid attributes and methods are:
 
   Object: .object_id, .color, .row, .col, .height, .width, .cells, .move_to(row, col), .move_by(row_delta, col_delta)
-  GameState: .grid, .objects, .counter, .get_object(id), .with_object(obj), .with_counter(n), .cell_at(row, col)
+  GameState: .grid, .objects, .counter, .get_object(id), .with_object(obj), .with_objects(list), .with_counter(n), .cell_at(row, col)
 
 There is NO: .x, .y, .position, .size, .is_blocked, .get_objects_by_color, .overlaps_with, obj['key']
 Write any blocking/filtering logic yourself using cell_at() and object attributes.
@@ -249,6 +250,7 @@ class LLMPlanner:
             "    \n"
             "    def get_object(self, object_id: str) -> Object | None\n"
             "    def with_object(self, updated_obj: Object) -> GameState  # replace one object by ID\n"
+            "    def with_objects(self, objects: list[Object]) -> GameState  # replace ALL objects\n"
             "    def with_counter(self, counter: int) -> GameState\n"
             "    def cell_at(self, row, col) -> int   # cell value, -1 if out of bounds\n"
             "```\n\n"

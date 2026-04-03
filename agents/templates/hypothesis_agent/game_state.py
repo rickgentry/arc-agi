@@ -94,6 +94,16 @@ class GameState:
             win_levels=self.win_levels,
         )
 
+    def with_objects(self, objects: tuple[Object, ...] | list[Object]) -> GameState:
+        """Return a new state with a completely new set of objects."""
+        return GameState(
+            grid=self.grid,
+            objects=tuple(objects),
+            counter=self.counter,
+            levels_completed=self.levels_completed,
+            win_levels=self.win_levels,
+        )
+
     def with_counter(self, counter: int) -> GameState:
         """Return a new state with updated counter."""
         return GameState(
