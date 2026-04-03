@@ -433,10 +433,21 @@ class HypothesisAgent(Agent):
 
         return action_name
 
+    MAX_SYNTHESIS_ATTEMPTS = 3
+
     def _synthesize_for_action(self, action_name: str) -> None:
-        """Synthesize or update the transition function for an action."""
+        """Synthesize or update the transition function with an iterative debug loop.
+
+        The LLM writes code, we execute it, show results, LLM fixes — repeat until
+        all observations pass or we hit the attempt limit.
+        """
         observations = self.world_model.get_observations_for(action_name)
         if not observations:
+            return
+
+        # Check if we already have a perfect function with no new observations
+        existing = self.world_model.functions.get(action_name)
+        if existing and existing.accuracy >= 1.0 and existing.observation_count == len(observations):
             return
 
         # Format observations for the LLM
@@ -445,43 +456,63 @@ class HypothesisAgent(Agent):
             for obs in observations
         )
 
-        # Check if we already have a function and it's accurate
-        existing = self.world_model.functions.get(action_name)
-        if existing and existing.accuracy >= 1.0 and existing.observation_count == len(observations):
-            return  # already perfect, no new observations
-
         current_code = existing.source_code if existing else "None — first attempt."
 
-        # If existing function has mismatches, ask LLM to fix
-        if existing and existing.accuracy < 1.0:
-            mismatches = self.world_model.get_mismatches(action_name)
+        for attempt in range(self.MAX_SYNTHESIS_ATTEMPTS):
+            # Check current accuracy
+            if existing and action_name in self.world_model.functions:
+                accuracy = self.world_model.functions[action_name].accuracy
+                if accuracy >= 1.0:
+                    logger.info(f"{action_name}: 100% accuracy after {attempt} fix(es)")
+                    return
+
+            mismatches = self.world_model.get_mismatches(action_name) if action_name in self.world_model.functions else []
+
             if mismatches:
-                logger.info(
-                    f"Fixing {action_name} function ({len(mismatches)} mismatches)"
-                )
+                # Fix mode: show the LLM what went wrong
                 mismatch_text = "\n---\n".join(
                     _format_mismatch_for_llm(m) for m in mismatches[:3]
+                )
+                logger.info(
+                    f"{action_name}: attempt {attempt + 1}/{self.MAX_SYNTHESIS_ATTEMPTS} — "
+                    f"fixing {len(mismatches)} mismatch(es)"
                 )
                 response = self.planner.fix_function(
                     action_name=action_name,
                     current_function=current_code,
                     mismatches_text=mismatch_text,
                 )
-                self.world_model.set_function(action_name, response.function_code)
-                accuracy = self.world_model.functions[action_name].accuracy
-                logger.info(f"Fixed {action_name}: accuracy={accuracy:.0%}")
+            else:
+                # First synthesis
+                logger.info(
+                    f"{action_name}: attempt {attempt + 1}/{self.MAX_SYNTHESIS_ATTEMPTS} — "
+                    f"synthesizing from {len(observations)} observation(s)"
+                )
+                response = self.planner.synthesize_function(
+                    action_name=action_name,
+                    observations_text=obs_text,
+                    current_function=current_code,
+                )
+
+            # Try to compile and verify
+            success = self.world_model.set_function(action_name, response.function_code)
+            if not success:
+                logger.warning(f"{action_name}: compilation failed, retrying")
+                current_code = response.function_code + "\n# COMPILATION FAILED"
+                existing = None  # force re-synthesis
+                continue
+
+            accuracy = self.world_model.functions[action_name].accuracy
+            current_code = response.function_code
+            existing = self.world_model.functions.get(action_name)
+            logger.info(f"{action_name}: accuracy={accuracy:.0%} after attempt {attempt + 1}")
+
+            if accuracy >= 1.0:
                 return
 
-        # Synthesize new function
-        logger.info(f"Synthesizing function for {action_name}")
-        response = self.planner.synthesize_function(
-            action_name=action_name,
-            observations_text=obs_text,
-            current_function=current_code,
+        # Log final state even if not perfect
+        final_acc = self.world_model.functions[action_name].accuracy if action_name in self.world_model.functions else 0
+        logger.warning(
+            f"{action_name}: gave up after {self.MAX_SYNTHESIS_ATTEMPTS} attempts "
+            f"(accuracy={final_acc:.0%})"
         )
-        success = self.world_model.set_function(action_name, response.function_code)
-        if success:
-            accuracy = self.world_model.functions[action_name].accuracy
-            logger.info(f"Synthesized {action_name}: accuracy={accuracy:.0%}")
-        else:
-            logger.warning(f"Failed to compile {action_name} function")
