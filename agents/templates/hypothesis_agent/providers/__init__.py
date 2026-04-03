@@ -25,9 +25,7 @@ def create_provider(provider_name: str | None = None, model: str | None = None) 
         elif os.getenv("OPENAI_API_KEY"):
             provider_name = "openai"
         else:
-            raise ValueError(
-                "No LLM provider configured. Set ANTHROPIC_API_KEY or OPENAI_API_KEY."
-            )
+            provider_name = "mock"
 
     if provider_name == "claude":
         from .claude_provider import ClaudeProvider
@@ -35,5 +33,8 @@ def create_provider(provider_name: str | None = None, model: str | None = None) 
     elif provider_name == "openai":
         from .openai_provider import OpenAIProvider
         return OpenAIProvider(model=model or "gpt-4o-mini")
+    elif provider_name == "mock":
+        from .mock_provider import MockProvider
+        return MockProvider(model=model or "mock")
     else:
         raise ValueError(f"Unknown provider: {provider_name}")
