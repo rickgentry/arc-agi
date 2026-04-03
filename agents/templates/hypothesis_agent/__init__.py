@@ -203,6 +203,7 @@ class HypothesisAgent(Agent):
         self._plan_step: int = 0
         self._goal_hypothesis: str = ""
         self._prev_levels_completed: int = 0
+        self._last_explore_reasoning: str = ""
 
     def is_done(self, frames: list[FrameData], latest_frame: FrameData) -> bool:
         return latest_frame.state is GameState.WIN
@@ -280,7 +281,7 @@ class HypothesisAgent(Agent):
         action.reasoning = {
             "phase": self._phase,
             "action": action_name,
-            "world_model_status": self.world_model.get_action_summary()[:200],
+            "explore_reasoning": self._last_explore_reasoning,
         }
         return action
 
@@ -293,10 +294,15 @@ class HypothesisAgent(Agent):
         untested = self.world_model.get_untested_actions(available)
         low_conf = self.world_model.get_low_confidence_actions()
 
-        # If all actions are confident and we've explored enough, move to plan
+        # If all actions are confident with enough observations, move to plan
+        min_obs_met = all(
+            len(self.world_model.get_observations_for(a)) >= 2
+            for a in {obs.action for obs in self.world_model.observations}
+        )
         if (
             self.world_model.all_actions_confident()
             and not untested
+            and min_obs_met
             and self._explore_count > 6
         ):
             logger.info("All actions confident — transitioning to PLAN")
@@ -312,6 +318,7 @@ class HypothesisAgent(Agent):
         # If there are untested actions, try them first (no LLM call needed)
         if untested:
             action = untested[0]
+            self._last_explore_reasoning = f"Trying untested action {action}"
             logger.info(f"Phase: EXPLORE — trying untested action {action}")
             return action
 
@@ -329,6 +336,7 @@ class HypothesisAgent(Agent):
             available_actions=available,
             observation_history=obs_history,
         )
+        self._last_explore_reasoning = response.reasoning
         return response.next_action
 
     def _format_observation_history(self) -> str:
@@ -461,7 +469,7 @@ class HypothesisAgent(Agent):
             f"({len(observations)} observations)"
         )
 
-        # Use the interactive synthesis loop
+        # Try interactive synthesis loop first
         final_code = self.planner.synthesize_with_execution(
             action_name=action_name,
             observations=observations,
@@ -475,7 +483,20 @@ class HypothesisAgent(Agent):
             if success:
                 accuracy = self.world_model.functions[action_name].accuracy
                 logger.info(f"{action_name}: final accuracy={accuracy:.0%}")
+                return
             else:
                 logger.warning(f"{action_name}: final function failed to compile")
+
+        # Fallback: simple single-shot synthesis
+        logger.info(f"{action_name}: falling back to simple synthesis")
+        response = self.planner.synthesize_function(
+            action_name=action_name,
+            observations_text=obs_text,
+            current_function=current_code,
+        )
+        success = self.world_model.set_function(action_name, response.function_code)
+        if success:
+            accuracy = self.world_model.functions[action_name].accuracy
+            logger.info(f"{action_name}: fallback accuracy={accuracy:.0%}")
         else:
-            logger.warning(f"{action_name}: synthesis loop returned no function")
+            logger.warning(f"{action_name}: fallback also failed to compile")
