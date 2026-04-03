@@ -494,13 +494,23 @@ class HypothesisAgent(Agent):
         if existing and existing.accuracy >= 1.0 and existing.observation_count == len(observations):
             return
 
-        # Format observations for the LLM — include grid with each observation
+        # Format observations for this action — include grid with each
         obs_parts = []
         for i, obs in enumerate(observations):
-            obs_parts.append(f"--- Observation {i + 1} ---")
+            obs_parts.append(f"--- Observation {i + 1} ({action_name}) ---")
             obs_parts.append(_format_observation_for_llm(obs.state_before, obs.action, obs.state_after))
             obs_parts.append(f"Grid before action:")
             obs_parts.append(_format_grid_compact(obs.state_before))
+
+        # Also show a sample of observations from OTHER actions so the LLM
+        # can spot cross-action patterns (e.g. counter bar moves on every action)
+        other_obs = [o for o in self.world_model.observations if o.action != action_name]
+        if other_obs:
+            obs_parts.append("--- Observations from OTHER actions (for context) ---")
+            for o in other_obs[:4]:  # limit to 4 to save tokens
+                obs_parts.append(f"[{o.action}]:")
+                obs_parts.append(_format_observation_for_llm(o.state_before, o.action, o.state_after))
+
         obs_text = "\n\n".join(obs_parts)
 
         current_code = existing.source_code if existing else "None — first attempt."
