@@ -76,7 +76,7 @@ class GameState:
 Write the function. Respond with the `function_code` field containing ONLY the Python function definition."""
 
 
-FIX_PROMPT = """Your transition function for {action_name} has mismatches with observed behavior.
+FIX_PROMPT = """Your transition function for {action_name} has errors or mismatches.
 
 ## Your current function:
 
@@ -84,9 +84,20 @@ FIX_PROMPT = """Your transition function for {action_name} has mismatches with o
 {current_function}
 ```
 
-## Mismatches (your prediction vs actual):
+## Errors and mismatches:
 
 {mismatches}
+
+IMPORTANT: If you see a RUNTIME ERROR like "'Object' object has no attribute 'x'", it means
+your code used a wrong attribute or method name. The ONLY valid attributes and methods are:
+
+  Object attributes: .object_id, .color, .row, .col, .height, .width, .cells
+  Object methods: .move_to(row, col), .move_by(row_delta, col_delta), .overlaps_with(other)
+
+  GameState methods: .get_object(id), .get_objects_by_color(color), .with_object(obj),
+                     .with_counter(n), .cell_at(row, col), .is_blocked(row, col, h, w, blocking_colors)
+
+Do NOT use: .x, .y, .position, .size, .resize, .name, .with_position, .with_objects, obj['key']
 
 Fix the function to handle ALL observations correctly. The function must match every observed transition."""
 

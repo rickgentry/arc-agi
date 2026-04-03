@@ -129,12 +129,26 @@ def _format_observation_for_llm(
 def _format_mismatch_for_llm(mismatch: dict) -> str:
     """Format a verification mismatch for the LLM fix prompt."""
     lines = []
+    state_before = mismatch["state_before"]
+    actual = mismatch["actual"]
+
     if "error" in mismatch:
-        lines.append(f"ERROR: {mismatch['error']}")
+        lines.append(f"RUNTIME ERROR: {mismatch['error']}")
+        if "traceback" in mismatch:
+            # Include last few lines of traceback to show which line failed
+            tb_lines = mismatch["traceback"].strip().split("\n")
+            # Get the relevant lines (skip the first "Traceback..." line)
+            relevant = [l for l in tb_lines if "in action" in l or "Error" in l or "Attribute" in l or "    " in l]
+            if relevant:
+                lines.append("Traceback (relevant lines):")
+                for tl in relevant[-6:]:
+                    lines.append(f"  {tl.strip()}")
+        lines.append(f"\nInput state that caused the error:")
+        lines.append(f"  {state_before.format_for_llm()}")
+        lines.append(f"\nExpected output state:")
+        lines.append(f"  {actual.format_for_llm()}")
     else:
         predicted = mismatch["predicted"]
-        actual = mismatch["actual"]
-        state_before = mismatch["state_before"]
 
         lines.append(f"Input state: {state_before.format_for_llm()}")
         lines.append(f"Predicted: {predicted.format_for_llm()}")

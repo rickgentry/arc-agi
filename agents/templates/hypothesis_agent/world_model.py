@@ -169,9 +169,12 @@ class WorldModel:
                         "actual": obs.state_after,
                     })
             except Exception as e:
+                import traceback
+                tb = traceback.format_exc()
                 mismatches.append({
                     "state_before": obs.state_before,
                     "error": str(e),
+                    "traceback": tb,
                     "actual": obs.state_after,
                 })
         return mismatches
