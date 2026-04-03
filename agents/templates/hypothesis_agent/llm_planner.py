@@ -1,95 +1,144 @@
 # agents/templates/hypothesis_agent/llm_planner.py
+"""LLM planner with code synthesis for world model building."""
+
 import logging
 from typing import Optional
 
-from .grid_utils import CroppedGrid, format_grid_for_llm, format_diff_for_llm, CellChange
-from .mechanics_model import MechanicsModel
+from .game_state import GameState
+from .grid_utils import CroppedGrid, format_grid_for_llm
 from .object_tracker import ObjectTracker, ObjectDiff
 from .providers import LLMProvider
 from .schemas import (
-    ExploreResponse,
-    ExecuteResponse,
-    HypothesizeResponse,
+    ExploreActionResponse,
+    GoalHypothesisResponse,
     PlanResponse,
+    PlanStep,
+    SynthesizeResponse,
 )
 
 logger = logging.getLogger(__name__)
 
 
-def _build_context_block(
-    cropped_grid: CroppedGrid,
-    object_tracker: ObjectTracker,
-    mechanics_model: MechanicsModel,
-    available_actions: list[str],
-    levels_completed: int,
-    win_levels: int,
-    actions_remaining: int,
-) -> str:
-    """Build the common context block included in all LLM prompts."""
-    parts = [
-        format_grid_for_llm(cropped_grid),
-        "",
-        object_tracker.format_current_objects_for_llm(),
-        "",
-        mechanics_model.format_for_llm(),
-        "",
-        f"AVAILABLE ACTIONS: {', '.join(available_actions)}",
-        f"LEVELS COMPLETED: {levels_completed} / {win_levels}",
-        f"ACTIONS REMAINING: {actions_remaining}",
-    ]
-    return "\n".join(parts)
+SYNTHESIZE_PROMPT = """You are writing a Python transition function for an interactive grid game.
+
+You just observed what happened when a specific action was taken. Write a Python function
+that reproduces this transition.
+
+## API
+
+The function receives a `GameState` and returns a new `GameState`. Available API:
+
+```python
+class Object:
+    object_id: str      # e.g. "obj_1"
+    color: int          # 0-15
+    row: int            # top-left row
+    col: int            # top-left col
+    height: int
+    width: int
+    cells: tuple[tuple[int, int], ...]  # all (row, col) positions
+
+    def move_to(row, col) -> Object       # move to absolute position
+    def move_by(row_delta, col_delta) -> Object  # move by delta
+    def overlaps_with(other: Object) -> bool
+
+class GameState:
+    grid: tuple[tuple[int, ...], ...]   # 64x64 grid, values 0-15
+    objects: tuple[Object, ...]
+    counter: int
+    levels_completed: int
+    win_levels: int
+
+    def get_object(object_id: str) -> Object | None
+    def get_objects_by_color(color: int) -> list[Object]
+    def with_object(updated_obj: Object) -> GameState  # replace one object
+    def with_counter(counter: int) -> GameState
+    def cell_at(row, col) -> int          # -1 if out of bounds
+    def is_blocked(row, col, height, width, blocking_colors=None) -> bool
+```
+
+## Rules
+
+1. The function MUST be named `{action_name}` (lowercase, e.g. `action1`)
+2. NEVER mutate the input state — always return a new GameState
+3. Always increment the counter by 1
+4. Keep it simple — match exactly what you observed
+5. Handle edge cases: blocking by grid boundaries, blocking by certain colors
+
+## Observations
+
+{observations}
+
+## Current function (if any — fix it based on mismatches)
+
+{current_function}
+
+Write the function. Respond with the `function_code` field containing ONLY the Python function definition."""
 
 
-HYPOTHESIZE_PROMPT = """You are an AI agent that has just been placed into a new interactive grid game.
-You can see the initial grid state and the objects detected in it.
-You have never played this game before — you don't know the rules, goals, or mechanics.
+FIX_PROMPT = """Your transition function for {action_name} has mismatches with observed behavior.
 
-Analyze the grid and objects carefully. Based on visual patterns, spatial layout, and any cues you can infer:
-1. Generate hypotheses about what the game mechanics might be (how actions affect objects)
-2. Generate hypotheses about what the goal might be
-3. Write initial mechanics rules (your best guesses)
-4. List open questions that exploration should answer
-5. Suggest which action to try first to learn the most
+## Your current function:
 
-Be specific about which objects you think are interactive vs. static, and why."""
+```python
+{current_function}
+```
 
+## Mismatches (your prediction vs actual):
 
-EXPLORE_PROMPT = """You are exploring an interactive grid game to learn its mechanics.
-You have a current understanding of the mechanics (which may be incomplete or wrong).
-You just took an action and observed what changed.
+{mismatches}
 
-Based on the observation:
-1. Update the mechanics rules — add new rules, revise wrong ones, increase/decrease confidence
-2. Choose the next action that will teach you the most about unknown mechanics
-3. Prioritize testing open questions
-4. If an action had no effect, note that the action may not apply in this context
-
-Be precise about what changed and what it means for the game rules."""
+Fix the function to handle ALL observations correctly. The function must match every observed transition."""
 
 
-PLAN_PROMPT = """You are planning a sequence of actions to make progress in the game.
-You have learned the game's mechanics through exploration.
+EXPLORE_ACTION_PROMPT = """You are exploring an interactive grid game to learn how each action works.
+Your goal is to build an accurate transition model (Python functions) for every action.
 
-Using your mechanics model as a world model, simulate a plan:
-1. Start from the current state
-2. For each step, predict what will change based on the mechanics rules
-3. Rate your confidence in each prediction
-4. Aim toward what you believe the goal is
-5. Flag any steps where you're uncertain about the outcome
+## Current world model status:
 
-If you're not confident enough about a step, list it as an uncertainty.
-Keep plans short (5-15 steps) — we can replan after executing."""
+{world_model_summary}
+
+## Untested actions: {untested_actions}
+## Low-confidence actions: {low_confidence_actions}
+
+## Current state:
+
+{state_summary}
+
+## Available actions: {available_actions}
+
+## Strategy:
+1. FIRST: Try any untested actions to discover what they do
+2. THEN: Re-test low-confidence actions in different states (near boundaries, different positions)
+3. Test actions near boundaries to discover blocking rules
+4. Test actions when objects are at different positions to confirm movement amounts
+
+Choose the next action to take. Prefer untested actions, then boundary tests for known actions."""
 
 
-EXECUTE_PROMPT = """You just executed an action from your plan.
-Compare the predicted outcome with what actually happened.
+GOAL_HYPOTHESIS_PROMPT = """You are playing an interactive grid game. Based on what you've observed so far,
+hypothesize what the goal of the game is.
 
-1. Did the prediction match reality? Be precise — check object positions, new/removed objects, state changes.
-2. If it didn't match, what was different? Update the mechanics rules accordingly.
-3. Should we continue with the current plan, or replan?
+## Current state:
 
-Only say prediction_matched=true if the actual diff is consistent with what was predicted.
-If anything unexpected happened, flag it even if the overall direction was correct."""
+{state_summary}
+
+## World model (learned transition functions):
+
+{world_model_summary}
+
+## Transition history:
+
+{history}
+
+## Clues:
+- The game has {win_levels} levels
+- You've completed {levels_completed} levels so far
+- Look at the spatial relationship between objects
+- Consider: what arrangement of objects would "complete" or "solve" the puzzle?
+- Common game goals: move objects to a target, overlap objects, fill a pattern, clear obstacles
+
+What is the goal?"""
 
 
 class LLMPlanner:
@@ -98,110 +147,98 @@ class LLMPlanner:
     def __init__(self, provider: LLMProvider) -> None:
         self.provider = provider
 
-    def hypothesize(
+    def synthesize_function(
         self,
-        cropped_grid: CroppedGrid,
-        object_tracker: ObjectTracker,
-        available_actions: list[str],
-        levels_completed: int,
-        win_levels: int,
-        actions_remaining: int,
-    ) -> HypothesizeResponse:
-        """Generate initial hypotheses about game mechanics and goals."""
-        mechanics = MechanicsModel()
-        context = _build_context_block(
-            cropped_grid, object_tracker, mechanics,
-            available_actions, levels_completed, win_levels, actions_remaining,
+        action_name: str,
+        observations_text: str,
+        current_function: str = "None — this is the first attempt.",
+    ) -> SynthesizeResponse:
+        """Ask the LLM to write a Python transition function for an action."""
+        prompt = SYNTHESIZE_PROMPT.format(
+            action_name=action_name.lower(),
+            observations=observations_text,
+            current_function=current_function,
         )
-
-        messages = [
-            {"role": "user", "content": f"{HYPOTHESIZE_PROMPT}\n\n{context}"},
-        ]
-        return self.provider.complete(messages, HypothesizeResponse)
-
-    def explore(
-        self,
-        cropped_grid: CroppedGrid,
-        object_tracker: ObjectTracker,
-        mechanics_model: MechanicsModel,
-        object_diff: ObjectDiff,
-        last_action: Optional[str],
-        available_actions: list[str],
-        levels_completed: int,
-        win_levels: int,
-        actions_remaining: int,
-    ) -> ExploreResponse:
-        """Decide next exploration action based on current understanding."""
-        context = _build_context_block(
-            cropped_grid, object_tracker, mechanics_model,
-            available_actions, levels_completed, win_levels, actions_remaining,
-        )
-
-        diff_text = object_diff.format_for_llm() if object_diff else "No previous action taken."
-        history_text = mechanics_model.format_transition_history()
-
-        prompt = (
-            f"{EXPLORE_PROMPT}\n\n"
-            f"LAST ACTION: {last_action or 'none'}\n"
-            f"OBSERVED CHANGES:\n{diff_text}\n\n"
-            f"{history_text}\n\n"
-            f"{context}"
-        )
-
         messages = [{"role": "user", "content": prompt}]
-        return self.provider.complete(messages, ExploreResponse)
+        return self.provider.complete(messages, SynthesizeResponse)
 
-    def plan(
+    def fix_function(
         self,
-        cropped_grid: CroppedGrid,
-        object_tracker: ObjectTracker,
-        mechanics_model: MechanicsModel,
+        action_name: str,
+        current_function: str,
+        mismatches_text: str,
+    ) -> SynthesizeResponse:
+        """Ask the LLM to fix a transition function that has mismatches."""
+        prompt = FIX_PROMPT.format(
+            action_name=action_name.lower(),
+            current_function=current_function,
+            mismatches=mismatches_text,
+        )
+        messages = [{"role": "user", "content": prompt}]
+        return self.provider.complete(messages, SynthesizeResponse)
+
+    def choose_explore_action(
+        self,
+        world_model_summary: str,
+        untested_actions: list[str],
+        low_confidence_actions: list[str],
+        state_summary: str,
         available_actions: list[str],
+    ) -> ExploreActionResponse:
+        """Ask the LLM which action to try next during exploration."""
+        prompt = EXPLORE_ACTION_PROMPT.format(
+            world_model_summary=world_model_summary,
+            untested_actions=", ".join(untested_actions) if untested_actions else "none",
+            low_confidence_actions=", ".join(low_confidence_actions) if low_confidence_actions else "none",
+            state_summary=state_summary,
+            available_actions=", ".join(available_actions),
+        )
+        messages = [{"role": "user", "content": prompt}]
+        return self.provider.complete(messages, ExploreActionResponse)
+
+    def hypothesize_goal(
+        self,
+        state_summary: str,
+        world_model_summary: str,
+        history_text: str,
         levels_completed: int,
         win_levels: int,
+    ) -> GoalHypothesisResponse:
+        """Ask the LLM to hypothesize the game's goal."""
+        prompt = GOAL_HYPOTHESIS_PROMPT.format(
+            state_summary=state_summary,
+            world_model_summary=world_model_summary,
+            history=history_text,
+            levels_completed=levels_completed,
+            win_levels=win_levels,
+        )
+        messages = [{"role": "user", "content": prompt}]
+        return self.provider.complete(messages, GoalHypothesisResponse)
+
+    def generate_plan(
+        self,
+        state_summary: str,
+        world_model_summary: str,
+        goal_hypothesis: str,
+        available_actions: list[str],
         actions_remaining: int,
     ) -> PlanResponse:
-        """Generate a multi-step plan using the mechanics model as world model."""
-        context = _build_context_block(
-            cropped_grid, object_tracker, mechanics_model,
-            available_actions, levels_completed, win_levels, actions_remaining,
-        )
+        """Ask the LLM to generate a plan to achieve the goal."""
+        prompt = f"""You are planning actions to achieve the game goal.
 
-        history_text = mechanics_model.format_transition_history()
+## Goal: {goal_hypothesis}
 
-        prompt = f"{PLAN_PROMPT}\n\n{history_text}\n\n{context}"
+## Current state:
+{state_summary}
 
+## World model (transition functions):
+{world_model_summary}
+
+## Available actions: {', '.join(available_actions)}
+## Actions remaining: {actions_remaining}
+
+Generate a plan — a sequence of actions that moves toward the goal.
+Use your knowledge of the transition functions to predict what each action will do.
+Keep the plan short (5-15 steps). We can replan after executing."""
         messages = [{"role": "user", "content": prompt}]
         return self.provider.complete(messages, PlanResponse)
-
-    def evaluate_execution(
-        self,
-        cropped_grid: CroppedGrid,
-        object_tracker: ObjectTracker,
-        mechanics_model: MechanicsModel,
-        planned_action: str,
-        predicted_diff: str,
-        actual_diff: ObjectDiff,
-        available_actions: list[str],
-        levels_completed: int,
-        win_levels: int,
-        actions_remaining: int,
-    ) -> ExecuteResponse:
-        """Evaluate whether an executed action matched the plan's prediction."""
-        context = _build_context_block(
-            cropped_grid, object_tracker, mechanics_model,
-            available_actions, levels_completed, win_levels, actions_remaining,
-        )
-
-        actual_diff_text = actual_diff.format_for_llm()
-
-        prompt = (
-            f"{EXECUTE_PROMPT}\n\n"
-            f"PLANNED ACTION: {planned_action}\n"
-            f"PREDICTED OUTCOME: {predicted_diff}\n"
-            f"ACTUAL OUTCOME:\n{actual_diff_text}\n\n"
-            f"{context}"
-        )
-
-        messages = [{"role": "user", "content": prompt}]
-        return self.provider.complete(messages, ExecuteResponse)

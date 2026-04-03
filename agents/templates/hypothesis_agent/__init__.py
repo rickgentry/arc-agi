@@ -1,3 +1,9 @@
+"""HypothesisAgent: LLM-guided world model learning for ARC-AGI-3.
+
+Explores games by synthesizing Python transition functions as the world model.
+Uses these functions to simulate plans without LLM calls.
+"""
+
 import logging
 import os
 from typing import Any, Optional
@@ -5,13 +11,13 @@ from typing import Any, Optional
 from arcengine import FrameData, GameAction, GameState
 
 from ...agent import Agent
+from .game_state import GameState as HGameState, Object
 from .grid_utils import crop_grid
-from .mechanics_model import Hypothesis, MechanicsModel
-from .object_tracker import ObjectDiff, ObjectTracker
-from .phase_controller import Phase, PhaseController
 from .llm_planner import LLMPlanner
+from .object_tracker import ObjectTracker
 from .providers import create_provider
 from .schemas import PlanResponse
+from .world_model import WorldModel
 
 logger = logging.getLogger(__name__)
 
@@ -28,19 +34,13 @@ ACTION_NAME_MAP = {
 
 
 def _action_name_to_game_action(name: str) -> GameAction:
-    """Convert an action name string to a GameAction enum value.
-
-    Handles LLM responses that include extra text after the action name,
-    e.g. "ACTION1 - Start with ACTION1 to observe..."
-    """
+    """Convert an action name string to a GameAction enum value."""
     normalized = name.upper().strip()
     if normalized in ACTION_NAME_MAP:
         return ACTION_NAME_MAP[normalized]
-    # Try extracting just the first word (e.g. "ACTION1 - explanation..." -> "ACTION1")
     first_word = normalized.split()[0].rstrip(".,;:-") if normalized else ""
     if first_word in ACTION_NAME_MAP:
         return ACTION_NAME_MAP[first_word]
-    # Try finding any action name anywhere in the string
     for action_name in ACTION_NAME_MAP:
         if action_name in normalized:
             return ACTION_NAME_MAP[action_name]
@@ -48,6 +48,7 @@ def _action_name_to_game_action(name: str) -> GameAction:
 
 
 def _available_actions_as_strings(frame: FrameData) -> list[str]:
+    """Convert available action IDs from a frame to action name strings."""
     names = []
     for action_id in frame.available_actions:
         try:
@@ -58,11 +59,116 @@ def _available_actions_as_strings(frame: FrameData) -> list[str]:
     return names
 
 
+def _frame_to_game_state(
+    frame: FrameData,
+    object_tracker: ObjectTracker,
+    counter: int,
+) -> HGameState:
+    """Convert an arcengine FrameData + tracked objects into our GameState."""
+    grid = frame.frame[0] if frame.frame else []
+    objects = [
+        Object(
+            object_id=obj.object_id,
+            color=obj.color,
+            row=obj.bounding_box[0],
+            col=obj.bounding_box[1],
+            height=obj.bounding_box[2] - obj.bounding_box[0] + 1,
+            width=obj.bounding_box[3] - obj.bounding_box[1] + 1,
+            cells=obj.cells,
+        )
+        for obj in object_tracker.current_objects
+    ]
+    return HGameState.from_grid(
+        grid=grid,
+        objects=objects,
+        counter=counter,
+        levels_completed=frame.levels_completed,
+        win_levels=frame.win_levels,
+    )
+
+
+def _format_observation_for_llm(
+    state_before: HGameState,
+    action: str,
+    state_after: HGameState,
+) -> str:
+    """Format an observation as text for the LLM synthesis prompt."""
+    lines = [f"Action: {action}"]
+    lines.append(f"Counter: {state_before.counter} -> {state_after.counter}")
+
+    for obj_before in state_before.objects:
+        obj_after = state_after.get_object(obj_before.object_id)
+        if obj_after is None:
+            lines.append(f"  {obj_before.object_id} (color {obj_before.color}): DISAPPEARED")
+            continue
+
+        row_delta = obj_after.row - obj_before.row
+        col_delta = obj_after.col - obj_before.col
+        if row_delta != 0 or col_delta != 0:
+            lines.append(
+                f"  {obj_before.object_id} (color {obj_before.color}): "
+                f"moved from ({obj_before.row},{obj_before.col}) to ({obj_after.row},{obj_after.col}) "
+                f"[delta: row={row_delta:+d}, col={col_delta:+d}]"
+            )
+        else:
+            lines.append(
+                f"  {obj_before.object_id} (color {obj_before.color}): "
+                f"stayed at ({obj_before.row},{obj_before.col})"
+            )
+
+    for obj_after in state_after.objects:
+        if state_before.get_object(obj_after.object_id) is None:
+            lines.append(
+                f"  {obj_after.object_id} (color {obj_after.color}): "
+                f"APPEARED at ({obj_after.row},{obj_after.col})"
+            )
+
+    return "\n".join(lines)
+
+
+def _format_mismatch_for_llm(mismatch: dict) -> str:
+    """Format a verification mismatch for the LLM fix prompt."""
+    lines = []
+    if "error" in mismatch:
+        lines.append(f"ERROR: {mismatch['error']}")
+    else:
+        predicted = mismatch["predicted"]
+        actual = mismatch["actual"]
+        state_before = mismatch["state_before"]
+
+        lines.append(f"Input state: {state_before.format_for_llm()}")
+        lines.append(f"Predicted: {predicted.format_for_llm()}")
+        lines.append(f"Actual:    {actual.format_for_llm()}")
+
+        for obj_p in predicted.objects:
+            obj_a = actual.get_object(obj_p.object_id)
+            if obj_a and (obj_p.row != obj_a.row or obj_p.col != obj_a.col):
+                lines.append(
+                    f"  {obj_p.object_id}: predicted ({obj_p.row},{obj_p.col}) "
+                    f"but actual ({obj_a.row},{obj_a.col})"
+                )
+    return "\n".join(lines)
+
+
+# Phases for the new loop
+PHASE_EXPLORE = "explore"
+PHASE_SYNTHESIZE = "synthesize"
+PHASE_PLAN = "plan"
+PHASE_EXECUTE = "execute"
+
+
 class HypothesisAgent(Agent):
-    """An agent that uses LLM-guided hypothesis testing to learn game mechanics
-    and plan actions using the learned mechanics as a world model."""
+    """An agent that synthesizes Python transition functions as a world model.
+
+    Loop:
+    1. EXPLORE: try actions, observe transitions
+    2. SYNTHESIZE: LLM writes Python functions matching observations
+    3. PLAN: use functions to simulate action sequences toward the goal
+    4. EXECUTE: run the plan, verify predictions
+    """
 
     MAX_ACTIONS = 80
+    EXPLORE_BUDGET = 18  # max actions spent exploring before planning
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -73,16 +179,16 @@ class HypothesisAgent(Agent):
         self.planner = LLMPlanner(self.provider)
 
         self.object_tracker = ObjectTracker()
-        self.mechanics_model = MechanicsModel()
-        self.phase_controller = PhaseController(max_actions=self.MAX_ACTIONS)
+        self.world_model = WorldModel()
 
-        self._current_plan: Optional[PlanResponse] = None
-        self._plan_step_index: int = 0
+        self._phase = PHASE_EXPLORE
         self._last_action_name: Optional[str] = None
-        self._last_object_diff: Optional[ObjectDiff] = None
-        self._prev_grid: Optional[list[list[int]]] = None
+        self._prev_state: Optional[HGameState] = None
+        self._explore_count: int = 0
+        self._current_plan: list[str] = []
+        self._plan_step: int = 0
+        self._goal_hypothesis: str = ""
         self._prev_levels_completed: int = 0
-        self._explore_action_count: int = 0
 
     def is_done(self, frames: list[FrameData], latest_frame: FrameData) -> bool:
         return latest_frame.state is GameState.WIN
@@ -93,9 +199,9 @@ class HypothesisAgent(Agent):
         # Handle reset states
         if latest_frame.state in [GameState.NOT_PLAYED, GameState.GAME_OVER]:
             if latest_frame.state == GameState.GAME_OVER:
-                self.phase_controller.on_game_over()
-                self._current_plan = None
-                self._plan_step_index = 0
+                self._phase = PHASE_EXPLORE
+                self._current_plan = []
+                self._plan_step = 0
             action = GameAction.RESET
             action.reasoning = "Game needs reset"
             return action
@@ -105,166 +211,223 @@ class HypothesisAgent(Agent):
             logger.info(
                 f"Level completed! {self._prev_levels_completed} -> {latest_frame.levels_completed}"
             )
-            self.phase_controller.on_level_complete()
             self.object_tracker.reset()
-            self._current_plan = None
-            self._plan_step_index = 0
+            self._current_plan = []
+            self._plan_step = 0
+            # Keep world model — mechanics likely persist across levels
+            self._phase = PHASE_EXPLORE
+            self._explore_count = 0
         self._prev_levels_completed = latest_frame.levels_completed
 
-        # Get the current grid (first layer)
+        # Get current grid and update object tracker
         current_grid = latest_frame.frame[0] if latest_frame.frame else []
+        self.object_tracker.update(current_grid)
 
-        # Update object tracker and compute diff
-        object_diff = self.object_tracker.update(current_grid)
-        self._last_object_diff = object_diff
+        # Build current GameState
+        current_state = _frame_to_game_state(
+            latest_frame, self.object_tracker, self.action_counter
+        )
 
-        # Record transition if we had a previous action
-        if self._last_action_name and self._prev_grid is not None:
-            self.mechanics_model = self.mechanics_model.with_transition(
-                action=self._last_action_name,
-                diff_summary=object_diff.format_for_llm(),
-                levels_completed=latest_frame.levels_completed,
+        # Record observation from previous action
+        if self._last_action_name and self._prev_state is not None:
+            self.world_model.record_observation(
+                self._prev_state,
+                self._last_action_name,
+                None,
+                current_state,
             )
+            # Synthesize/update function for the action we just took
+            self._synthesize_for_action(self._last_action_name)
 
-        self._prev_grid = current_grid
-
-        # Crop grid for LLM context
-        cropped = crop_grid(current_grid)
         available = _available_actions_as_strings(latest_frame)
         actions_remaining = self.MAX_ACTIONS - self.action_counter
 
-        phase = self.phase_controller.current_phase
+        # Phase logic
+        if self._phase == PHASE_EXPLORE:
+            action_name = self._do_explore(current_state, available)
 
-        # HYPOTHESIZE phase
-        if phase == Phase.HYPOTHESIZE:
-            logger.info("Phase: HYPOTHESIZE")
-            response = self.planner.hypothesize(
-                cropped, self.object_tracker, available,
-                latest_frame.levels_completed, latest_frame.win_levels,
-                actions_remaining,
-            )
-            self.mechanics_model = self.mechanics_model.with_update(
-                rules=response.initial_mechanics,
-                confidence="low",
-                open_questions=response.open_questions,
-                hypotheses=[
-                    Hypothesis(mechanic=h.mechanic, confidence=h.confidence)
-                    for h in response.hypotheses
-                ],
-            )
-            self.phase_controller.on_hypothesize_complete()
+        elif self._phase == PHASE_PLAN:
+            action_name = self._do_plan(current_state, available, actions_remaining)
 
-            action = _action_name_to_game_action(response.suggested_first_action)
-            self._last_action_name = response.suggested_first_action
-            self._explore_action_count += 1
-            if action.is_complex():
-                action.set_data({"x": 32, "y": 32})
-            action.reasoning = {"phase": "hypothesize", "hypotheses": len(response.hypotheses)}
+        elif self._phase == PHASE_EXECUTE:
+            action_name = self._do_execute(current_state, available, actions_remaining)
+
+        else:
+            action_name = self._do_explore(current_state, available)
+
+        # Save state for next observation
+        self._prev_state = current_state
+        self._last_action_name = action_name
+
+        # Convert to GameAction
+        action = _action_name_to_game_action(action_name)
+        if action.is_complex():
+            action.set_data({"x": 32, "y": 32})
+        action.reasoning = {
+            "phase": self._phase,
+            "action": action_name,
+            "world_model_status": self.world_model.get_action_summary()[:200],
+        }
+        return action
+
+    def _do_explore(
+        self, state: HGameState, available: list[str]
+    ) -> str:
+        """Choose next exploration action."""
+        self._explore_count += 1
+
+        untested = self.world_model.get_untested_actions(available)
+        low_conf = self.world_model.get_low_confidence_actions()
+
+        # If all actions are confident and we've explored enough, move to plan
+        if (
+            self.world_model.all_actions_confident()
+            and not untested
+            and self._explore_count > 6
+        ):
+            logger.info("All actions confident — transitioning to PLAN")
+            self._phase = PHASE_PLAN
+            return self._do_plan(state, available, self.MAX_ACTIONS - self.action_counter)
+
+        # If we've exhausted explore budget, force transition to plan
+        if self._explore_count >= self.EXPLORE_BUDGET:
+            logger.info("Explore budget exhausted — transitioning to PLAN")
+            self._phase = PHASE_PLAN
+            return self._do_plan(state, available, self.MAX_ACTIONS - self.action_counter)
+
+        # If there are untested actions, try them first (no LLM call needed)
+        if untested:
+            action = untested[0]
+            logger.info(f"Phase: EXPLORE — trying untested action {action}")
             return action
 
-        # EXPLORE phase
-        if phase == Phase.EXPLORE:
-            logger.info(f"Phase: EXPLORE (action {self._explore_action_count})")
-            response = self.planner.explore(
-                cropped, self.object_tracker, self.mechanics_model,
-                object_diff, self._last_action_name, available,
-                latest_frame.levels_completed, latest_frame.win_levels,
-                actions_remaining,
+        # Ask LLM which action to try next
+        logger.info(f"Phase: EXPLORE — asking LLM for next action (step {self._explore_count})")
+        response = self.planner.choose_explore_action(
+            world_model_summary=self.world_model.get_action_summary(),
+            untested_actions=untested,
+            low_confidence_actions=low_conf,
+            state_summary=state.format_for_llm(),
+            available_actions=available,
+        )
+        return response.next_action
+
+    def _do_plan(
+        self, state: HGameState, available: list[str], actions_remaining: int
+    ) -> str:
+        """Generate and start executing a plan."""
+        # Hypothesize goal if we haven't yet
+        if not self._goal_hypothesis:
+            logger.info("Phase: PLAN — hypothesizing goal")
+            obs_text = "\n".join(
+                _format_observation_for_llm(obs.state_before, obs.action, obs.state_after)
+                for obs in self.world_model.observations[-10:]
             )
-            self.mechanics_model = self.mechanics_model.with_update(
-                rules=response.updated_rules,
-                confidence=response.confidence,
-                open_questions=response.open_questions,
-                hypotheses=[
-                    Hypothesis(mechanic=h.mechanic, confidence=h.confidence)
-                    for h in response.hypotheses
-                ],
+            goal_resp = self.planner.hypothesize_goal(
+                state_summary=state.format_for_llm(),
+                world_model_summary=self.world_model.get_action_summary(),
+                history_text=obs_text,
+                levels_completed=state.levels_completed,
+                win_levels=state.win_levels,
             )
-            self._explore_action_count += 1
-            self.phase_controller.on_explore_step(
-                confidence=response.confidence,
-                actions_taken=self._explore_action_count,
+            self._goal_hypothesis = goal_resp.goal_hypothesis
+            logger.info(f"Goal hypothesis: {self._goal_hypothesis}")
+
+        # Generate plan
+        logger.info("Phase: PLAN — generating action plan")
+        plan_resp = self.planner.generate_plan(
+            state_summary=state.format_for_llm(),
+            world_model_summary=self.world_model.get_action_summary(),
+            goal_hypothesis=self._goal_hypothesis,
+            available_actions=available,
+            actions_remaining=actions_remaining,
+        )
+
+        self._current_plan = [step.action for step in plan_resp.plan]
+        self._plan_step = 0
+        self._phase = PHASE_EXECUTE
+        logger.info(f"Plan: {self._current_plan}")
+
+        return self._do_execute(state, available, actions_remaining)
+
+    def _do_execute(
+        self, state: HGameState, available: list[str], actions_remaining: int
+    ) -> str:
+        """Execute the next step in the current plan."""
+        if not self._current_plan or self._plan_step >= len(self._current_plan):
+            # Plan exhausted — replan
+            logger.info("Plan exhausted — replanning")
+            self._phase = PHASE_PLAN
+            return self._do_plan(state, available, actions_remaining)
+
+        action_name = self._current_plan[self._plan_step]
+        self._plan_step += 1
+
+        # Simulate to verify prediction (optional — for logging)
+        predicted = self.world_model.simulate(state, action_name)
+        if predicted:
+            logger.info(
+                f"Phase: EXECUTE step {self._plan_step}/{len(self._current_plan)} — "
+                f"{action_name} (predicted objects: "
+                f"{[(o.object_id, o.row, o.col) for o in predicted.objects[:3]]})"
+            )
+        else:
+            logger.info(
+                f"Phase: EXECUTE step {self._plan_step}/{len(self._current_plan)} — "
+                f"{action_name} (no simulation available)"
             )
 
-            action = _action_name_to_game_action(response.next_action)
-            self._last_action_name = response.next_action
-            if action.is_complex() and response.action_data:
-                action.set_data(response.action_data)
-            action.reasoning = {"phase": "explore", "reasoning": response.reasoning}
-            return action
+        return action_name
 
-        # PLAN phase
-        if phase == Phase.PLAN:
-            logger.info("Phase: PLAN")
-            plan_response = self.planner.plan(
-                cropped, self.object_tracker, self.mechanics_model,
-                available, latest_frame.levels_completed,
-                latest_frame.win_levels, actions_remaining,
-            )
-            self.phase_controller.on_plan_complete(
-                overall_confidence=plan_response.overall_confidence,
-                has_uncertainties=len(plan_response.uncertainties) > 0,
-            )
+    def _synthesize_for_action(self, action_name: str) -> None:
+        """Synthesize or update the transition function for an action."""
+        observations = self.world_model.get_observations_for(action_name)
+        if not observations:
+            return
 
-            if self.phase_controller.current_phase == Phase.EXPLORE:
-                return self.choose_action(frames, latest_frame)
+        # Format observations for the LLM
+        obs_text = "\n\n".join(
+            _format_observation_for_llm(obs.state_before, obs.action, obs.state_after)
+            for obs in observations
+        )
 
-            self._current_plan = plan_response
-            self._plan_step_index = 0
-            # Fall through to EXECUTE
+        # Check if we already have a function and it's accurate
+        existing = self.world_model.functions.get(action_name)
+        if existing and existing.accuracy >= 1.0 and existing.observation_count == len(observations):
+            return  # already perfect, no new observations
 
-        # EXECUTE phase
-        if self.phase_controller.current_phase == Phase.EXECUTE:
-            logger.info(f"Phase: EXECUTE (step {self._plan_step_index})")
+        current_code = existing.source_code if existing else "None — first attempt."
 
-            if self._current_plan and self._plan_step_index > 0:
-                prev_step = self._current_plan.plan[self._plan_step_index - 1]
-                eval_response = self.planner.evaluate_execution(
-                    cropped, self.object_tracker, self.mechanics_model,
-                    prev_step.action, prev_step.predicted_diff, object_diff,
-                    available, latest_frame.levels_completed,
-                    latest_frame.win_levels, actions_remaining,
+        # If existing function has mismatches, ask LLM to fix
+        if existing and existing.accuracy < 1.0:
+            mismatches = self.world_model.get_mismatches(action_name)
+            if mismatches:
+                logger.info(
+                    f"Fixing {action_name} function ({len(mismatches)} mismatches)"
                 )
-                if eval_response.updated_rules:
-                    self.mechanics_model = self.mechanics_model.with_update(
-                        rules=eval_response.updated_rules,
-                        confidence=self.mechanics_model.confidence,
-                        open_questions=list(self.mechanics_model.open_questions),
-                        hypotheses=[
-                            Hypothesis(mechanic=h.mechanic, confidence=h.confidence)
-                            for h in self.mechanics_model.hypotheses
-                        ],
-                    )
-                self.phase_controller.on_execute_step(
-                    prediction_matched=eval_response.prediction_matched,
+                mismatch_text = "\n---\n".join(
+                    _format_mismatch_for_llm(m) for m in mismatches[:3]
                 )
-                if not eval_response.continue_plan:
-                    self._current_plan = None
-                    self._plan_step_index = 0
-                    return self.choose_action(frames, latest_frame)
+                response = self.planner.fix_function(
+                    action_name=action_name,
+                    current_function=current_code,
+                    mismatches_text=mismatch_text,
+                )
+                self.world_model.set_function(action_name, response.function_code)
+                accuracy = self.world_model.functions[action_name].accuracy
+                logger.info(f"Fixed {action_name}: accuracy={accuracy:.0%}")
+                return
 
-            if self._current_plan and self._plan_step_index < len(self._current_plan.plan):
-                step = self._current_plan.plan[self._plan_step_index]
-                self._plan_step_index += 1
-                action = _action_name_to_game_action(step.action)
-                self._last_action_name = step.action
-                if action.is_complex():
-                    action.set_data({"x": 32, "y": 32})
-                action.reasoning = {
-                    "phase": "execute",
-                    "step": self._plan_step_index,
-                    "predicted": step.predicted_diff,
-                    "confidence": step.confidence,
-                }
-                return action
-
-            # Plan exhausted, replan
-            self._current_plan = None
-            self._plan_step_index = 0
-            self.phase_controller.current_phase = Phase.PLAN
-            return self.choose_action(frames, latest_frame)
-
-        # Fallback
-        logger.warning(f"Unexpected phase: {phase}, falling back to EXPLORE")
-        self.phase_controller.current_phase = Phase.EXPLORE
-        return self.choose_action(frames, latest_frame)
+        # Synthesize new function
+        logger.info(f"Synthesizing function for {action_name}")
+        response = self.planner.synthesize_function(
+            action_name=action_name,
+            observations_text=obs_text,
+            current_function=current_code,
+        )
+        success = self.world_model.set_function(action_name, response.function_code)
+        if success:
+            accuracy = self.world_model.functions[action_name].accuracy
+            logger.info(f"Synthesized {action_name}: accuracy={accuracy:.0%}")
+        else:
+            logger.warning(f"Failed to compile {action_name} function")

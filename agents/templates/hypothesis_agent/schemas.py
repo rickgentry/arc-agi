@@ -41,3 +41,23 @@ class ExecuteResponse(BaseModel):
     updated_rules: str | None
     continue_plan: bool
     replan_reason: str | None
+
+
+class SynthesizeResponse(BaseModel):
+    """LLM response containing a synthesized Python transition function."""
+    function_code: str  # Python source code defining a function
+    reasoning: str  # explanation of the logic
+
+
+class ExploreActionResponse(BaseModel):
+    """LLM response choosing the next exploration action."""
+    next_action: str
+    action_data: dict[str, int] | None
+    reasoning: str
+
+
+class GoalHypothesisResponse(BaseModel):
+    """LLM response hypothesizing the game's goal."""
+    goal_hypothesis: str
+    confidence: float
+    reasoning: str
