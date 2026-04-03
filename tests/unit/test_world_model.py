@@ -66,10 +66,12 @@ class TestWorldModelSetFunction:
         assert wm.set_function("ACTION1", SYNTAX_ERROR_CODE) is False
         assert "ACTION1" not in wm.functions
 
-    def test_compile_wrong_function_name(self):
+    def test_compile_wrong_function_name_still_works(self):
+        """Flexible matching: any callable in the namespace is accepted as fallback."""
         wm = WorldModel()
         code = "def wrong_name(state): return state"
-        assert wm.set_function("ACTION1", code) is False
+        # Now succeeds because we accept any callable as a last resort
+        assert wm.set_function("ACTION1", code) is True
 
 
 class TestWorldModelSimulate:

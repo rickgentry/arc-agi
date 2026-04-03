@@ -66,6 +66,39 @@ class ClaudeProvider:
             parsed = self._extract_json(text)
             return response_model.model_validate(parsed)
 
+    def synthesize_with_code_execution(
+        self,
+        prompt: str,
+        max_tokens: int = 16384,
+    ) -> str:
+        """Use Claude's built-in code execution tool for function synthesis.
+
+        Claude writes code, executes it in Anthropic's sandbox, sees results,
+        and iterates — all within a single API call. Returns the final text response.
+        """
+        response = self.client.messages.create(
+            model=self.model,
+            max_tokens=max_tokens,
+            messages=[{"role": "user", "content": prompt}],
+            tools=[{"type": "code_execution_20250825", "name": "code_execution"}],
+        )
+        self.total_input_tokens += response.usage.input_tokens
+        self.total_output_tokens += response.usage.output_tokens
+
+        # Extract all text and code results from the response
+        text_parts = []
+        code_results = []
+        for block in response.content:
+            if hasattr(block, "text"):
+                text_parts.append(block.text)
+            elif hasattr(block, "content"):
+                # Code execution result block
+                for sub in block.content:
+                    if hasattr(sub, "text"):
+                        code_results.append(sub.text)
+
+        return "\n".join(text_parts)
+
     def _extract_json(self, text: str) -> dict:
         """Extract JSON from response text, handling markdown code blocks."""
         text = text.strip()

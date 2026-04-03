@@ -216,88 +216,127 @@ class LLMPlanner:
         current_function: str = "None — first attempt.",
         max_turns: int = 5,
     ) -> Optional[str]:
-        """Interactive synthesis: LLM writes code, we execute it, show results, repeat.
+        """Use Claude's built-in code execution tool for function synthesis.
 
-        Returns the final function code if successful, None if all attempts fail.
+        Claude writes code, executes it in Anthropic's sandbox, sees results,
+        and iterates — all within a single API call. Returns the final function code.
         """
         fn_name = action_name.lower()
 
-        initial_prompt = (
-            f"You are writing a Python transition function named `{fn_name}` for game action {action_name}.\n"
-            "You have a code execution environment. Respond with JSON containing:\n"
-            "- \"action\": one of \"run_code\", \"test_function\", or \"submit\"\n"
-            "- \"code\": Python code to run/test/submit\n"
-            "- \"reasoning\": your thinking\n\n"
-            "TOOLS:\n"
-            "- run_code: Execute Python to inspect observations and debug. The variable `observations` is available.\n"
-            "- test_function: Test your function against all observations. Returns pass/fail per observation.\n"
-            "- submit: Commit your final function.\n\n"
-            f"IMPORTANT: The function MUST be named `{fn_name}` and take a single GameState parameter.\n\n"
-            "API (ONLY these attributes/methods exist):\n"
-            "  Object: .object_id, .color, .row, .col, .height, .width, .cells\n"
-            "  Object: .move_to(row, col) -> Object, .move_by(row_delta, col_delta) -> Object\n"
-            "  GameState: .get_object(id), .get_objects_by_color(color), .with_object(obj) -> GameState\n"
-            "  GameState: .with_counter(n) -> GameState, .cell_at(row, col) -> int\n"
-            "  GameState: .is_blocked(row, col, h, w, blocking_colors=set()) -> bool\n"
-            "  GameState: .objects (tuple of all Objects), .counter (int)\n\n"
-            "DO NOT USE: .x, .y, .position, .size, .name, obj['key'], .with_objects()\n\n"
-            f"## Observations:\n\n{observations_text}\n\n"
-            f"## Current function:\n{current_function}\n\n"
-            "Start by using test_function to write and test your function."
+        # Check if provider supports code execution
+        if not hasattr(self.provider, "synthesize_with_code_execution"):
+            logger.info(f"Provider doesn't support code execution, using simple synthesis")
+            return None
+
+        prompt = (
+            f"Write a Python function named `{fn_name}` that models what game action {action_name} does.\n\n"
+            "The function takes a GameState and returns a new GameState.\n\n"
+            "## Observed transitions (what actually happened when this action was taken):\n\n"
+            f"{observations_text}\n\n"
+            f"## Current function (if any):\n{current_function}\n\n"
+            "## API\n\n"
+            "```python\n"
+            "class Object:  # frozen dataclass\n"
+            "    object_id: str      # e.g. 'obj_5'\n"
+            "    color: int          # 0-15\n"
+            "    row: int            # top-left row\n"
+            "    col: int            # top-left col\n"
+            "    height: int\n"
+            "    width: int\n"
+            "    cells: tuple[tuple[int, int], ...]  # all (row, col) positions\n"
+            "    \n"
+            "    def move_to(self, row: int, col: int) -> Object: ...  # returns new Object at position\n"
+            "    def move_by(self, row_delta: int, col_delta: int) -> Object: ...  # returns new Object shifted by delta\n"
+            "\n"
+            "class GameState:  # frozen dataclass\n"
+            "    grid: tuple[tuple[int, ...], ...]   # 64x64 grid of cell values 0-15\n"
+            "    objects: tuple[Object, ...]          # all detected objects\n"
+            "    counter: int                         # action counter\n"
+            "    levels_completed: int\n"
+            "    win_levels: int\n"
+            "    \n"
+            "    def get_object(self, object_id: str) -> Object | None: ...\n"
+            "    def get_objects_by_color(self, color: int) -> list[Object]: ...\n"
+            "    def with_object(self, updated_obj: Object) -> GameState: ...  # replace one object\n"
+            "    def with_counter(self, counter: int) -> GameState: ...\n"
+            "    def cell_at(self, row: int, col: int) -> int: ...  # -1 if out of bounds\n"
+            "    def is_blocked(self, row: int, col: int, height: int, width: int, blocking_colors: set[int] | None = None) -> bool: ...\n"
+            "```\n\n"
+            "## Instructions\n\n"
+            "1. Use the code execution tool to explore the observation data — understand what moved, what stayed, what changed\n"
+            "2. Write the function and test it against the observations\n"
+            "3. Debug and fix until it matches ALL observations\n"
+            "4. At the end, print ONLY the final function definition between markers:\n"
+            "   FUNCTION_START\n"
+            "   def " + fn_name + "(state):\n"
+            "       ...\n"
+            "   FUNCTION_END\n\n"
+            "RULES:\n"
+            f"- Function MUST be named `{fn_name}`\n"
+            "- NEVER mutate the input state — always return a new GameState\n"
+            "- Always increment the counter: state.with_counter(state.counter + 1)\n"
+            "- Use move_by(row_delta, col_delta) for movement\n"
+            "- Check is_blocked() for boundary/wall detection\n"
         )
 
-        messages = [{"role": "user", "content": initial_prompt}]
+        try:
+            response_text = self.provider.synthesize_with_code_execution(prompt)
+            logger.info(f"Code execution synthesis complete for {action_name}")
 
-        from .schemas import CodeExecutionResponse
-
-        for turn in range(max_turns):
-            try:
-                response = self.provider.complete(messages, CodeExecutionResponse)
-            except Exception as e:
-                logger.warning(f"Synthesis turn {turn} failed: {e}")
-                break
-
-            action = response.action.lower().strip()
-            code = response.code
-            reasoning = response.reasoning
-
-            logger.info(f"Synthesis turn {turn + 1}: action={action}, reasoning={reasoning[:100]}")
-
-            if action == "submit":
-                # LLM is done — return the final code
-                logger.info(f"Function submitted for {action_name}")
+            # Extract the function from between markers
+            code = self._extract_function_from_response(response_text, fn_name)
+            if code:
                 return code
 
-            elif action == "run_code":
-                # Execute arbitrary code for debugging
-                result = execute_code(code, observations)
-                result_text = format_tool_result(result)
-                logger.debug(f"run_code result: {result_text[:200]}")
+            # Fallback: try to find a function definition in the response
+            code = self._extract_any_function(response_text, fn_name)
+            if code:
+                return code
 
-                messages.append({"role": "assistant", "content": f"Action: run_code\nReasoning: {reasoning}\nCode:\n```python\n{code}\n```"})
-                messages.append({"role": "user", "content": f"Execution result:\n{result_text}"})
+            logger.warning(f"Could not extract function from code execution response")
+            return None
 
-            elif action == "test_function":
-                # Test a function against observations
-                result = test_function(code, action_name, observations)
-                result_text = format_tool_result(result)
-                logger.debug(f"test_function result: {result_text[:200]}")
+        except Exception as e:
+            logger.warning(f"Code execution synthesis failed for {action_name}: {e}")
+            return None
 
-                messages.append({"role": "assistant", "content": f"Action: test_function\nReasoning: {reasoning}\nCode:\n```python\n{code}\n```"})
-                messages.append({"role": "user", "content": f"Test result:\n{result_text}"})
+    def _extract_function_from_response(self, text: str, fn_name: str) -> Optional[str]:
+        """Extract function code from between FUNCTION_START/FUNCTION_END markers."""
+        if "FUNCTION_START" in text and "FUNCTION_END" in text:
+            start = text.index("FUNCTION_START") + len("FUNCTION_START")
+            end = text.index("FUNCTION_END")
+            return text[start:end].strip()
+        return None
 
-                # If all tests pass, auto-submit
-                if result.get("compiled") and all(r.get("passed") for r in result.get("results", [])):
-                    if result.get("results"):
-                        logger.info(f"All tests pass — auto-submitting {action_name}")
-                        return code
+    def _extract_any_function(self, text: str, fn_name: str) -> Optional[str]:
+        """Try to extract a function definition from response text."""
+        # Look for ```python blocks containing the function
+        import re
+        patterns = [
+            rf"```python\s*\n(def {fn_name}\(.*?\n(?:.*?\n)*?)```",
+            rf"```\s*\n(def {fn_name}\(.*?\n(?:.*?\n)*?)```",
+            rf"(def {fn_name}\(state.*?\):\n(?:    .*\n)*)",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.MULTILINE)
+            if match:
+                return match.group(1).strip()
 
-            else:
-                # Unknown action — treat as reasoning, ask to continue
-                messages.append({"role": "assistant", "content": f"Reasoning: {reasoning}"})
-                messages.append({"role": "user", "content": "Please use action 'run_code', 'test_function', or 'submit'."})
+        # Last resort: find last occurrence of the function def
+        lines = text.split("\n")
+        func_lines = []
+        capturing = False
+        for line in reversed(lines):
+            if capturing:
+                if line and not line[0].isspace() and not line.startswith("def "):
+                    break
+                func_lines.insert(0, line)
+            elif f"def {fn_name}(" in line:
+                func_lines.insert(0, line)
+                capturing = True
 
-        logger.warning(f"Synthesis loop exhausted for {action_name} after {max_turns} turns")
+        if func_lines:
+            return "\n".join(func_lines).strip()
         return None
 
     def choose_explore_action(
