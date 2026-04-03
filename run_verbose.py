@@ -132,9 +132,9 @@ def main():
         from arcengine import GameState
 
         action_num = agent.action_counter
-        phase = agent.phase_controller.current_phase
+        phase = agent._phase
 
-        print(separator(f"ACTION {action_num} | Phase: {phase.value.upper()} | State: {latest_frame.state.name}"))
+        print(separator(f"ACTION {action_num} | Phase: {phase.upper()} | State: {latest_frame.state.name}"))
         print(f"  Levels: {latest_frame.levels_completed}/{latest_frame.win_levels} | Budget remaining: {agent.MAX_ACTIONS - action_num}")
 
         # Show grid
@@ -148,17 +148,14 @@ def main():
         if agent.object_tracker.current_objects:
             print(f"\n  {agent.object_tracker.format_current_objects_for_llm()}")
 
-        # Show last diff
-        if agent._last_object_diff and agent._last_action_name:
-            diff_text = agent._last_object_diff.format_for_llm()
-            if "no changes" not in diff_text.lower() and "no objects" not in diff_text.lower():
-                print(f"\n  LAST ACTION: {agent._last_action_name}")
-                print(f"  {diff_text}")
+        # Show last action
+        if agent._last_action_name:
+            print(f"\n  LAST ACTION: {agent._last_action_name}")
 
-        # Show mechanics model
-        mech = agent.mechanics_model.format_for_llm()
-        if "no mechanics" not in mech.lower():
-            print(f"\n  {mech}")
+        # Show world model (synthesized transition functions)
+        wm_summary = agent.world_model.get_action_summary()
+        if "no transition" not in wm_summary.lower():
+            print(f"\n  {wm_summary}")
 
         # Call original
         action = original_choose(frames, latest_frame)
@@ -183,8 +180,10 @@ def main():
     print(f"  Levels completed: {agent.levels_completed}")
     print(f"  Actions taken: {agent.action_counter}")
     print(f"  LLM tokens: input={agent.provider.total_input_tokens}, output={agent.provider.total_output_tokens}")
-    print(f"\n  FINAL MECHANICS MODEL:")
-    print(f"  {agent.mechanics_model.format_for_llm()}")
+    print(f"\n  FINAL WORLD MODEL:")
+    print(f"  {agent.world_model.get_action_summary()}")
+    if agent._goal_hypothesis:
+        print(f"\n  GOAL HYPOTHESIS: {agent._goal_hypothesis}")
 
 
 if __name__ == "__main__":
