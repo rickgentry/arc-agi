@@ -119,20 +119,39 @@ def _format_observation_for_llm(
                 f"[grid at src: {src_cell}, grid at dst: {dst_cell}]"
             )
         else:
-            # Show surrounding cells to help understand blocking
+            # Show what's around the object in all directions to help
+            # the LLM understand why it didn't move (blocking)
             r, c = obj_before.row, obj_before.col
-            nearby = {
-                "here": state_before.cell_at(r, c),
-                "above": state_before.cell_at(r - 5, c),
-                "below": state_before.cell_at(r + 5, c),
-                "left": state_before.cell_at(r, c - 5),
-                "right": state_before.cell_at(r, c + 5),
-            }
-            nearby_str = ", ".join(f"{k}={v}" for k, v in nearby.items() if v != -1)
+            h, w = obj_before.height, obj_before.width
+
+            # Sample cells just outside each edge of the object's bounding box
+            edges = {}
+            # Above: row just above the object
+            above_row = r - 1
+            if above_row >= 0:
+                above_colors = set(state_before.cell_at(above_row, c + dc) for dc in range(w))
+                edges["above(row {})".format(above_row)] = sorted(above_colors)
+            # Below: row just below the object
+            below_row = r + h
+            if below_row < 64:
+                below_colors = set(state_before.cell_at(below_row, c + dc) for dc in range(w))
+                edges["below(row {})".format(below_row)] = sorted(below_colors)
+            # Left: column just left of the object
+            left_col = c - 1
+            if left_col >= 0:
+                left_colors = set(state_before.cell_at(r + dr, left_col) for dr in range(h))
+                edges["left(col {})".format(left_col)] = sorted(left_colors)
+            # Right: column just right of the object
+            right_col = c + w
+            if right_col < 64:
+                right_colors = set(state_before.cell_at(r + dr, right_col) for dr in range(h))
+                edges["right(col {})".format(right_col)] = sorted(right_colors)
+
+            edge_str = ", ".join(f"{k}=colors{v}" for k, v in edges.items())
             lines.append(
-                f"  {obj_before.object_id} (color {obj_before.color}): "
+                f"  {obj_before.object_id} (color {obj_before.color}, {h}x{w}): "
                 f"stayed at ({obj_before.row},{obj_before.col}) "
-                f"[nearby grid values: {nearby_str}]"
+                f"[edges: {edge_str}]"
             )
 
     for obj_after in state_after.objects:
