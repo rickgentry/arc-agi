@@ -61,3 +61,10 @@ class GoalHypothesisResponse(BaseModel):
     goal_hypothesis: str
     confidence: float
     reasoning: str
+
+
+class CodeExecutionResponse(BaseModel):
+    """LLM response in the interactive code execution loop."""
+    action: str  # "run_code", "test_function", or "submit"
+    code: str  # Python code to run/test/submit
+    reasoning: str  # explanation of what the LLM is doing

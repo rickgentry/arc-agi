@@ -4,10 +4,12 @@
 import logging
 from typing import Optional
 
+from .code_executor import execute_code, test_function, format_tool_result
 from .game_state import GameState
 from .grid_utils import CroppedGrid, format_grid_for_llm
 from .object_tracker import ObjectTracker, ObjectDiff
 from .providers import LLMProvider
+from .world_model import Observation
 from .schemas import (
     ExploreActionResponse,
     GoalHypothesisResponse,
@@ -205,6 +207,108 @@ class LLMPlanner:
         )
         messages = [{"role": "user", "content": prompt}]
         return self.provider.complete(messages, SynthesizeResponse)
+
+    def synthesize_with_execution(
+        self,
+        action_name: str,
+        observations: list[Observation],
+        observations_text: str,
+        current_function: str = "None — first attempt.",
+        max_turns: int = 5,
+    ) -> Optional[str]:
+        """Interactive synthesis: LLM writes code, we execute it, show results, repeat.
+
+        Returns the final function code if successful, None if all attempts fail.
+        """
+        fn_name = action_name.lower()
+
+        system_prompt = (
+            "You are writing a Python transition function for a game action. "
+            "You have access to a code execution environment.\n\n"
+            "WORKFLOW:\n"
+            "1. First, explore the observations to understand the pattern\n"
+            "2. Write a function and test it\n"
+            "3. If tests fail, debug and fix\n"
+            "4. When all tests pass, submit the final function\n\n"
+            "In your JSON response, use these fields:\n"
+            "- 'action': one of 'run_code', 'test_function', 'submit'\n"
+            "- 'code': the Python code to run/test/submit\n"
+            "- 'reasoning': your thinking\n\n"
+            "IMPORTANT: The function must be named '" + fn_name + "' and take a GameState parameter.\n\n"
+            "Available API:\n"
+            "  Object attrs: .object_id, .color, .row, .col, .height, .width, .cells\n"
+            "  Object methods: .move_to(row, col), .move_by(row_delta, col_delta), .overlaps_with(other)\n"
+            "  GameState methods: .get_object(id), .get_objects_by_color(color), .with_object(obj),\n"
+            "    .with_counter(n), .cell_at(row, col), .is_blocked(row, col, h, w, blocking_colors)\n\n"
+            "The 'observations' variable is available in run_code — a list of Observation objects with:\n"
+            "  .state_before (GameState), .action (str), .state_after (GameState)\n"
+        )
+
+        initial_prompt = (
+            f"Write a transition function for {action_name}.\n\n"
+            f"## Observations:\n\n{observations_text}\n\n"
+            f"## Current function:\n{current_function}\n\n"
+            "Start by exploring the observations with run_code, then write and test your function."
+        )
+
+        messages = [{"role": "user", "content": initial_prompt}]
+
+        from .schemas import CodeExecutionResponse
+
+        for turn in range(max_turns):
+            # Get LLM response — use a special schema for the interactive loop
+            try:
+                response = self.provider.complete(
+                    [{"role": "system", "content": system_prompt}] + messages
+                    if hasattr(self.provider, '_supports_system_in_messages') else messages,
+                    CodeExecutionResponse,
+                )
+            except Exception as e:
+                logger.warning(f"Synthesis turn {turn} failed: {e}")
+                break
+
+            action = response.action.lower().strip()
+            code = response.code
+            reasoning = response.reasoning
+
+            logger.info(f"Synthesis turn {turn + 1}: action={action}, reasoning={reasoning[:100]}")
+
+            if action == "submit":
+                # LLM is done — return the final code
+                logger.info(f"Function submitted for {action_name}")
+                return code
+
+            elif action == "run_code":
+                # Execute arbitrary code for debugging
+                result = execute_code(code, observations)
+                result_text = format_tool_result(result)
+                logger.debug(f"run_code result: {result_text[:200]}")
+
+                messages.append({"role": "assistant", "content": f"Action: run_code\nReasoning: {reasoning}\nCode:\n```python\n{code}\n```"})
+                messages.append({"role": "user", "content": f"Execution result:\n{result_text}"})
+
+            elif action == "test_function":
+                # Test a function against observations
+                result = test_function(code, action_name, observations)
+                result_text = format_tool_result(result)
+                logger.debug(f"test_function result: {result_text[:200]}")
+
+                messages.append({"role": "assistant", "content": f"Action: test_function\nReasoning: {reasoning}\nCode:\n```python\n{code}\n```"})
+                messages.append({"role": "user", "content": f"Test result:\n{result_text}"})
+
+                # If all tests pass, auto-submit
+                if result.get("compiled") and all(r.get("passed") for r in result.get("results", [])):
+                    if result.get("results"):
+                        logger.info(f"All tests pass — auto-submitting {action_name}")
+                        return code
+
+            else:
+                # Unknown action — treat as reasoning, ask to continue
+                messages.append({"role": "assistant", "content": f"Reasoning: {reasoning}"})
+                messages.append({"role": "user", "content": "Please use action 'run_code', 'test_function', or 'submit'."})
+
+        logger.warning(f"Synthesis loop exhausted for {action_name} after {max_turns} turns")
+        return None
 
     def choose_explore_action(
         self,

@@ -433,13 +433,11 @@ class HypothesisAgent(Agent):
 
         return action_name
 
-    MAX_SYNTHESIS_ATTEMPTS = 3
-
     def _synthesize_for_action(self, action_name: str) -> None:
-        """Synthesize or update the transition function with an iterative debug loop.
+        """Synthesize or update a transition function using an interactive code execution loop.
 
-        The LLM writes code, we execute it, show results, LLM fixes — repeat until
-        all observations pass or we hit the attempt limit.
+        The LLM can run code, test functions, and debug — similar to how
+        a developer would work in a REPL.
         """
         observations = self.world_model.get_observations_for(action_name)
         if not observations:
@@ -458,61 +456,26 @@ class HypothesisAgent(Agent):
 
         current_code = existing.source_code if existing else "None — first attempt."
 
-        for attempt in range(self.MAX_SYNTHESIS_ATTEMPTS):
-            # Check current accuracy
-            if existing and action_name in self.world_model.functions:
-                accuracy = self.world_model.functions[action_name].accuracy
-                if accuracy >= 1.0:
-                    logger.info(f"{action_name}: 100% accuracy after {attempt} fix(es)")
-                    return
-
-            mismatches = self.world_model.get_mismatches(action_name) if action_name in self.world_model.functions else []
-
-            if mismatches:
-                # Fix mode: show the LLM what went wrong
-                mismatch_text = "\n---\n".join(
-                    _format_mismatch_for_llm(m) for m in mismatches[:3]
-                )
-                logger.info(
-                    f"{action_name}: attempt {attempt + 1}/{self.MAX_SYNTHESIS_ATTEMPTS} — "
-                    f"fixing {len(mismatches)} mismatch(es)"
-                )
-                response = self.planner.fix_function(
-                    action_name=action_name,
-                    current_function=current_code,
-                    mismatches_text=mismatch_text,
-                )
-            else:
-                # First synthesis
-                logger.info(
-                    f"{action_name}: attempt {attempt + 1}/{self.MAX_SYNTHESIS_ATTEMPTS} — "
-                    f"synthesizing from {len(observations)} observation(s)"
-                )
-                response = self.planner.synthesize_function(
-                    action_name=action_name,
-                    observations_text=obs_text,
-                    current_function=current_code,
-                )
-
-            # Try to compile and verify
-            success = self.world_model.set_function(action_name, response.function_code)
-            if not success:
-                logger.warning(f"{action_name}: compilation failed, retrying")
-                current_code = response.function_code + "\n# COMPILATION FAILED"
-                existing = None  # force re-synthesis
-                continue
-
-            accuracy = self.world_model.functions[action_name].accuracy
-            current_code = response.function_code
-            existing = self.world_model.functions.get(action_name)
-            logger.info(f"{action_name}: accuracy={accuracy:.0%} after attempt {attempt + 1}")
-
-            if accuracy >= 1.0:
-                return
-
-        # Log final state even if not perfect
-        final_acc = self.world_model.functions[action_name].accuracy if action_name in self.world_model.functions else 0
-        logger.warning(
-            f"{action_name}: gave up after {self.MAX_SYNTHESIS_ATTEMPTS} attempts "
-            f"(accuracy={final_acc:.0%})"
+        logger.info(
+            f"Synthesizing {action_name} with interactive execution "
+            f"({len(observations)} observations)"
         )
+
+        # Use the interactive synthesis loop
+        final_code = self.planner.synthesize_with_execution(
+            action_name=action_name,
+            observations=observations,
+            observations_text=obs_text,
+            current_function=current_code,
+            max_turns=5,
+        )
+
+        if final_code:
+            success = self.world_model.set_function(action_name, final_code)
+            if success:
+                accuracy = self.world_model.functions[action_name].accuracy
+                logger.info(f"{action_name}: final accuracy={accuracy:.0%}")
+            else:
+                logger.warning(f"{action_name}: final function failed to compile")
+        else:
+            logger.warning(f"{action_name}: synthesis loop returned no function")
