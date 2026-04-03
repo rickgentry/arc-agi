@@ -164,7 +164,9 @@ def main():
         print(f"\n  >>> CHOSE: {action.name}", end="")
         if hasattr(action, 'reasoning') and action.reasoning:
             if isinstance(action.reasoning, dict):
-                r = action.reasoning.get("reasoning", action.reasoning.get("phase", ""))
+                r = action.reasoning.get("explore_reasoning",
+                    action.reasoning.get("reasoning",
+                    action.reasoning.get("phase", "")))
                 print(f" | {r}", end="")
             else:
                 print(f" | {action.reasoning}", end="")

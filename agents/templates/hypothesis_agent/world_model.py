@@ -294,4 +294,12 @@ class WorldModel:
         """Check if two states match (objects in same positions, same counter)."""
         if predicted.counter != actual.counter:
             return False
-        return predicted.objects_match(actual, tolerance=0)
+        if len(predicted.objects) != len(actual.objects):
+            return False
+        for obj_a in actual.objects:
+            obj_p = predicted.get_object(obj_a.object_id)
+            if obj_p is None:
+                return False
+            if obj_p.row != obj_a.row or obj_p.col != obj_a.col:
+                return False
+        return True

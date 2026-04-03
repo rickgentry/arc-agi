@@ -26,12 +26,10 @@ SYNTHESIZE_PROMPT = """You are writing a Python transition function for an inter
 You just observed what happened when a specific action was taken. Write a Python function
 that reproduces this transition.
 
-## API
-
-The function receives a `GameState` and returns a new `GameState`. Available API:
+## API (this is ALL that exists — write any other logic yourself)
 
 ```python
-class Object:
+class Object:  # frozen — NEVER mutate
     object_id: str      # e.g. "obj_1"
     color: int          # 0-15
     row: int            # top-left row
@@ -40,24 +38,22 @@ class Object:
     width: int
     cells: tuple[tuple[int, int], ...]  # all (row, col) positions
 
-    def move_to(row, col) -> Object       # move to absolute position
-    def move_by(row_delta, col_delta) -> Object  # move by delta
-    def overlaps_with(other: Object) -> bool
+    def move_to(row, col) -> Object       # new Object at absolute position
+    def move_by(row_delta, col_delta) -> Object  # new Object shifted by delta
 
-class GameState:
+class GameState:  # frozen — NEVER mutate
     grid: tuple[tuple[int, ...], ...]   # 64x64 grid, values 0-15
     objects: tuple[Object, ...]
     counter: int
-    levels_completed: int
-    win_levels: int
 
     def get_object(object_id: str) -> Object | None
-    def get_objects_by_color(color: int) -> list[Object]
     def with_object(updated_obj: Object) -> GameState  # replace one object
     def with_counter(counter: int) -> GameState
     def cell_at(row, col) -> int          # -1 if out of bounds
-    def is_blocked(row, col, height, width, blocking_colors=None) -> bool
 ```
+
+There is NO is_blocked, NO get_objects_by_color. Write your own logic using
+cell_at() to check what's at a position and determine blocking rules.
 
 ## Rules
 
@@ -93,13 +89,11 @@ FIX_PROMPT = """Your transition function for {action_name} has errors or mismatc
 IMPORTANT: If you see a RUNTIME ERROR like "'Object' object has no attribute 'x'", it means
 your code used a wrong attribute or method name. The ONLY valid attributes and methods are:
 
-  Object attributes: .object_id, .color, .row, .col, .height, .width, .cells
-  Object methods: .move_to(row, col), .move_by(row_delta, col_delta), .overlaps_with(other)
+  Object: .object_id, .color, .row, .col, .height, .width, .cells, .move_to(row, col), .move_by(row_delta, col_delta)
+  GameState: .grid, .objects, .counter, .get_object(id), .with_object(obj), .with_counter(n), .cell_at(row, col)
 
-  GameState methods: .get_object(id), .get_objects_by_color(color), .with_object(obj),
-                     .with_counter(n), .cell_at(row, col), .is_blocked(row, col, h, w, blocking_colors)
-
-Do NOT use: .x, .y, .position, .size, .resize, .name, .with_position, .with_objects, obj['key']
+There is NO: .x, .y, .position, .size, .is_blocked, .get_objects_by_color, .overlaps_with, obj['key']
+Write any blocking/filtering logic yourself using cell_at() and object attributes.
 
 Fix the function to handle ALL observations correctly. The function must match every observed transition."""
 
@@ -234,34 +228,33 @@ class LLMPlanner:
             "## Observed transitions (what actually happened when this action was taken):\n\n"
             f"{observations_text}\n\n"
             f"## Current function (if any):\n{current_function}\n\n"
-            "## API\n\n"
+            "## API (this is ALL that exists — write any other logic yourself)\n\n"
             "```python\n"
-            "class Object:  # frozen dataclass\n"
+            "class Object:  # frozen dataclass — NEVER mutate, always create new\n"
             "    object_id: str      # e.g. 'obj_5'\n"
             "    color: int          # 0-15\n"
-            "    row: int            # top-left row\n"
-            "    col: int            # top-left col\n"
+            "    row: int            # top-left row of bounding box\n"
+            "    col: int            # top-left col of bounding box\n"
             "    height: int\n"
             "    width: int\n"
             "    cells: tuple[tuple[int, int], ...]  # all (row, col) positions\n"
             "    \n"
-            "    def move_to(self, row: int, col: int) -> Object: ...  # returns new Object at position\n"
-            "    def move_by(self, row_delta: int, col_delta: int) -> Object: ...  # returns new Object shifted by delta\n"
+            "    def move_to(self, row, col) -> Object   # new Object at absolute position\n"
+            "    def move_by(self, row_delta, col_delta) -> Object  # new Object shifted by delta\n"
             "\n"
-            "class GameState:  # frozen dataclass\n"
-            "    grid: tuple[tuple[int, ...], ...]   # 64x64 grid of cell values 0-15\n"
+            "class GameState:  # frozen dataclass — NEVER mutate, always create new\n"
+            "    grid: tuple[tuple[int, ...], ...]   # 64x64 grid, cell values 0-15\n"
             "    objects: tuple[Object, ...]          # all detected objects\n"
-            "    counter: int                         # action counter\n"
-            "    levels_completed: int\n"
-            "    win_levels: int\n"
+            "    counter: int\n"
             "    \n"
-            "    def get_object(self, object_id: str) -> Object | None: ...\n"
-            "    def get_objects_by_color(self, color: int) -> list[Object]: ...\n"
-            "    def with_object(self, updated_obj: Object) -> GameState: ...  # replace one object\n"
-            "    def with_counter(self, counter: int) -> GameState: ...\n"
-            "    def cell_at(self, row: int, col: int) -> int: ...  # -1 if out of bounds\n"
-            "    def is_blocked(self, row: int, col: int, height: int, width: int, blocking_colors: set[int] | None = None) -> bool: ...\n"
+            "    def get_object(self, object_id: str) -> Object | None\n"
+            "    def with_object(self, updated_obj: Object) -> GameState  # replace one object by ID\n"
+            "    def with_counter(self, counter: int) -> GameState\n"
+            "    def cell_at(self, row, col) -> int   # cell value, -1 if out of bounds\n"
             "```\n\n"
+            "There is NO is_blocked, NO get_objects_by_color — write your own logic using\n"
+            "cell_at() to check what's at a position. Use the code execution tool to explore\n"
+            "the grid and discover which cell values block movement.\n\n"
             "## Instructions\n\n"
             "1. Use the code execution tool to explore the observation data — understand what moved, what stayed, what changed\n"
             "2. Write the function and test it against the observations\n"
