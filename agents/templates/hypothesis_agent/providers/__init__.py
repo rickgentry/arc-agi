@@ -33,6 +33,9 @@ def create_provider(provider_name: str | None = None, model: str | None = None) 
     elif provider_name == "openai":
         from .openai_provider import OpenAIProvider
         return OpenAIProvider(model=model or "gpt-4o-mini")
+    elif provider_name == "ollama":
+        from .ollama_provider import OllamaProvider
+        return OllamaProvider(model=model or "qwen2.5:32b")
     elif provider_name == "mock":
         from .mock_provider import MockProvider
         return MockProvider(model=model or "mock")
