@@ -87,19 +87,53 @@ def _frame_to_game_state(
     )
 
 
+def _format_grid_compact(state: HGameState) -> str:
+    """Format the grid compactly, showing only the active region with row/col headers."""
+    grid = state.grid
+    if not grid:
+        return "  (empty grid)"
+
+    # Find active region (non-zero cells)
+    min_r, max_r, min_c, max_c = len(grid), 0, len(grid[0]), 0
+    for r in range(len(grid)):
+        for c in range(len(grid[0])):
+            if grid[r][c] != 0:
+                min_r = min(min_r, r)
+                max_r = max(max_r, r)
+                min_c = min(min_c, c)
+                max_c = max(max_c, c)
+
+    if max_r == 0 and min_r == len(grid):
+        return "  (all zeros)"
+
+    # Add 1 cell padding
+    min_r = max(0, min_r - 1)
+    max_r = min(len(grid) - 1, max_r + 1)
+    min_c = max(0, min_c - 1)
+    max_c = min(len(grid[0]) - 1, max_c + 1)
+
+    lines = []
+    # Column header
+    col_nums = "".join(f"{c:3d}" for c in range(min_c, max_c + 1))
+    lines.append(f"     {col_nums}")
+    for r in range(min_r, max_r + 1):
+        row_vals = "".join(f"{grid[r][c]:3d}" for c in range(min_c, max_c + 1))
+        lines.append(f"  {r:3d}{row_vals}")
+    return "\n".join(lines)
+
+
 def _format_observation_for_llm(
     state_before: HGameState,
     action: str,
     state_after: HGameState,
 ) -> str:
-    """Format an observation as text for the LLM synthesis prompt.
-
-    Includes grid context around objects so the LLM can discover
-    which cell values are walkable vs blocking.
-    """
+    """Format an observation with the full grid so the LLM can see everything."""
     lines = [f"Action: {action}"]
     lines.append(f"Counter: {state_before.counter} -> {state_after.counter}")
+    lines.append("")
 
+    # Object changes
+    lines.append("Object changes:")
     for obj_before in state_before.objects:
         obj_after = state_after.get_object(obj_before.object_id)
         if obj_after is None:
@@ -109,49 +143,15 @@ def _format_observation_for_llm(
         row_delta = obj_after.row - obj_before.row
         col_delta = obj_after.col - obj_before.col
         if row_delta != 0 or col_delta != 0:
-            # Show what grid values are at source and destination
-            src_cell = state_before.cell_at(obj_before.row, obj_before.col)
-            dst_cell = state_before.cell_at(obj_after.row, obj_after.col)
             lines.append(
-                f"  {obj_before.object_id} (color {obj_before.color}): "
+                f"  {obj_before.object_id} (color {obj_before.color}, {obj_before.height}x{obj_before.width}): "
                 f"moved from ({obj_before.row},{obj_before.col}) to ({obj_after.row},{obj_after.col}) "
-                f"[delta: row={row_delta:+d}, col={col_delta:+d}] "
-                f"[grid at src: {src_cell}, grid at dst: {dst_cell}]"
+                f"[delta: row={row_delta:+d}, col={col_delta:+d}]"
             )
         else:
-            # Show what's around the object in all directions to help
-            # the LLM understand why it didn't move (blocking)
-            r, c = obj_before.row, obj_before.col
-            h, w = obj_before.height, obj_before.width
-
-            # Sample cells just outside each edge of the object's bounding box
-            edges = {}
-            # Above: row just above the object
-            above_row = r - 1
-            if above_row >= 0:
-                above_colors = set(state_before.cell_at(above_row, c + dc) for dc in range(w))
-                edges["above(row {})".format(above_row)] = sorted(above_colors)
-            # Below: row just below the object
-            below_row = r + h
-            if below_row < 64:
-                below_colors = set(state_before.cell_at(below_row, c + dc) for dc in range(w))
-                edges["below(row {})".format(below_row)] = sorted(below_colors)
-            # Left: column just left of the object
-            left_col = c - 1
-            if left_col >= 0:
-                left_colors = set(state_before.cell_at(r + dr, left_col) for dr in range(h))
-                edges["left(col {})".format(left_col)] = sorted(left_colors)
-            # Right: column just right of the object
-            right_col = c + w
-            if right_col < 64:
-                right_colors = set(state_before.cell_at(r + dr, right_col) for dr in range(h))
-                edges["right(col {})".format(right_col)] = sorted(right_colors)
-
-            edge_str = ", ".join(f"{k}=colors{v}" for k, v in edges.items())
             lines.append(
-                f"  {obj_before.object_id} (color {obj_before.color}, {h}x{w}): "
-                f"stayed at ({obj_before.row},{obj_before.col}) "
-                f"[edges: {edge_str}]"
+                f"  {obj_before.object_id} (color {obj_before.color}, {obj_before.height}x{obj_before.width}): "
+                f"stayed at ({obj_before.row},{obj_before.col})"
             )
 
     for obj_after in state_after.objects:
@@ -494,11 +494,16 @@ class HypothesisAgent(Agent):
         if existing and existing.accuracy >= 1.0 and existing.observation_count == len(observations):
             return
 
-        # Format observations for the LLM
-        obs_text = "\n\n".join(
-            _format_observation_for_llm(obs.state_before, obs.action, obs.state_after)
-            for obs in observations
-        )
+        # Format observations for the LLM — include the grid once
+        obs_parts = []
+        if observations:
+            obs_parts.append("GRID (before first observation):")
+            obs_parts.append(_format_grid_compact(observations[0].state_before))
+            obs_parts.append("")
+
+        for obs in observations:
+            obs_parts.append(_format_observation_for_llm(obs.state_before, obs.action, obs.state_after))
+        obs_text = "\n\n".join(obs_parts)
 
         current_code = existing.source_code if existing else "None — first attempt."
 
