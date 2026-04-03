@@ -222,33 +222,28 @@ class LLMPlanner:
         """
         fn_name = action_name.lower()
 
-        system_prompt = (
-            "You are writing a Python transition function for a game action. "
-            "You have access to a code execution environment.\n\n"
-            "WORKFLOW:\n"
-            "1. First, explore the observations to understand the pattern\n"
-            "2. Write a function and test it\n"
-            "3. If tests fail, debug and fix\n"
-            "4. When all tests pass, submit the final function\n\n"
-            "In your JSON response, use these fields:\n"
-            "- 'action': one of 'run_code', 'test_function', 'submit'\n"
-            "- 'code': the Python code to run/test/submit\n"
-            "- 'reasoning': your thinking\n\n"
-            "IMPORTANT: The function must be named '" + fn_name + "' and take a GameState parameter.\n\n"
-            "Available API:\n"
-            "  Object attrs: .object_id, .color, .row, .col, .height, .width, .cells\n"
-            "  Object methods: .move_to(row, col), .move_by(row_delta, col_delta), .overlaps_with(other)\n"
-            "  GameState methods: .get_object(id), .get_objects_by_color(color), .with_object(obj),\n"
-            "    .with_counter(n), .cell_at(row, col), .is_blocked(row, col, h, w, blocking_colors)\n\n"
-            "The 'observations' variable is available in run_code — a list of Observation objects with:\n"
-            "  .state_before (GameState), .action (str), .state_after (GameState)\n"
-        )
-
         initial_prompt = (
-            f"Write a transition function for {action_name}.\n\n"
+            f"You are writing a Python transition function named `{fn_name}` for game action {action_name}.\n"
+            "You have a code execution environment. Respond with JSON containing:\n"
+            "- \"action\": one of \"run_code\", \"test_function\", or \"submit\"\n"
+            "- \"code\": Python code to run/test/submit\n"
+            "- \"reasoning\": your thinking\n\n"
+            "TOOLS:\n"
+            "- run_code: Execute Python to inspect observations and debug. The variable `observations` is available.\n"
+            "- test_function: Test your function against all observations. Returns pass/fail per observation.\n"
+            "- submit: Commit your final function.\n\n"
+            f"IMPORTANT: The function MUST be named `{fn_name}` and take a single GameState parameter.\n\n"
+            "API (ONLY these attributes/methods exist):\n"
+            "  Object: .object_id, .color, .row, .col, .height, .width, .cells\n"
+            "  Object: .move_to(row, col) -> Object, .move_by(row_delta, col_delta) -> Object\n"
+            "  GameState: .get_object(id), .get_objects_by_color(color), .with_object(obj) -> GameState\n"
+            "  GameState: .with_counter(n) -> GameState, .cell_at(row, col) -> int\n"
+            "  GameState: .is_blocked(row, col, h, w, blocking_colors=set()) -> bool\n"
+            "  GameState: .objects (tuple of all Objects), .counter (int)\n\n"
+            "DO NOT USE: .x, .y, .position, .size, .name, obj['key'], .with_objects()\n\n"
             f"## Observations:\n\n{observations_text}\n\n"
             f"## Current function:\n{current_function}\n\n"
-            "Start by exploring the observations with run_code, then write and test your function."
+            "Start by using test_function to write and test your function."
         )
 
         messages = [{"role": "user", "content": initial_prompt}]
@@ -256,13 +251,8 @@ class LLMPlanner:
         from .schemas import CodeExecutionResponse
 
         for turn in range(max_turns):
-            # Get LLM response — use a special schema for the interactive loop
             try:
-                response = self.provider.complete(
-                    [{"role": "system", "content": system_prompt}] + messages
-                    if hasattr(self.provider, '_supports_system_in_messages') else messages,
-                    CodeExecutionResponse,
-                )
+                response = self.provider.complete(messages, CodeExecutionResponse)
             except Exception as e:
                 logger.warning(f"Synthesis turn {turn} failed: {e}")
                 break

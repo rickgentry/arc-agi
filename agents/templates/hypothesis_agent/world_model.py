@@ -267,10 +267,21 @@ class WorldModel:
             return None
 
         if fn_name not in local_ns:
-            # Try common variations
-            for name in [fn_name, action, action.upper(), f"do_{fn_name}"]:
+            # Try common variations the LLM might use
+            variations = [
+                fn_name, action, action.upper(), action.lower(),
+                f"do_{fn_name}", f"transition_{fn_name}",
+                f"{fn_name}_transition", f"transition_{action}",
+                f"{action}_transition", f"transition_{action.upper()}",
+            ]
+            for name in variations:
                 if name in local_ns and callable(local_ns[name]):
                     return local_ns[name]
+            # Last resort: find any callable in the namespace
+            for name, val in local_ns.items():
+                if callable(val) and not name.startswith("_"):
+                    logger.info(f"Using '{name}' as function for {action} (expected '{fn_name}')")
+                    return val
             logger.warning(
                 f"Function '{fn_name}' not found in compiled code. "
                 f"Available: {list(local_ns.keys())}"
