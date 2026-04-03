@@ -91,10 +91,11 @@ FIX_PROMPT = """Your transition function for {action_name} has mismatches with o
 Fix the function to handle ALL observations correctly. The function must match every observed transition."""
 
 
-EXPLORE_ACTION_PROMPT = """You are exploring an interactive grid game to learn how each action works.
-Your goal is to build an accurate transition model (Python functions) for every action.
+EXPLORE_ACTION_PROMPT = """You are exploring an interactive grid game to build an accurate world model.
+Your world model is a set of Python transition functions — one per action.
+These functions must correctly predict the game state after any action in ANY state.
 
-## Current world model status:
+## Current world model:
 
 {world_model_summary}
 
@@ -105,15 +106,32 @@ Your goal is to build an accurate transition model (Python functions) for every 
 
 {state_summary}
 
+## Observation history (what we've seen so far):
+
+{observation_history}
+
 ## Available actions: {available_actions}
 
-## Strategy:
-1. FIRST: Try any untested actions to discover what they do
-2. THEN: Re-test low-confidence actions in different states (near boundaries, different positions)
-3. Test actions near boundaries to discover blocking rules
-4. Test actions when objects are at different positions to confirm movement amounts
+## Your job: Choose the SINGLE most informative action to take next.
 
-Choose the next action to take. Prefer untested actions, then boundary tests for known actions."""
+Think about what CONDITIONS have NOT been tested yet for each action:
+
+1. **Untested actions**: If any action hasn't been tried at all, try it first.
+2. **Boundary conditions**: Has each movement action been tested when the moving object
+   is near the edge of the grid or near a wall/barrier? If not, move the object toward
+   a boundary and then test the action to discover blocking rules.
+3. **Object interactions**: Has each action been tested when objects are near each other
+   or overlapping? What happens when a moving object reaches another object's position?
+4. **Different states**: Has each action been tested from multiple starting positions?
+   An action might behave differently depending on where objects are (e.g., wrapping,
+   conditional effects, proximity triggers).
+5. **Repeated actions**: Has the same action been applied consecutively? Does the effect
+   change on repetition (e.g., toggle, cycle, diminishing returns)?
+6. **Combined effects**: After changing the state with one action, does another action
+   behave differently than before?
+
+Choose the action that will teach us the most about an UNTESTED CONDITION.
+Explain what condition you're testing and what you expect to learn."""
 
 
 GOAL_HYPOTHESIS_PROMPT = """You are playing an interactive grid game. Based on what you've observed so far,
@@ -184,6 +202,7 @@ class LLMPlanner:
         low_confidence_actions: list[str],
         state_summary: str,
         available_actions: list[str],
+        observation_history: str = "",
     ) -> ExploreActionResponse:
         """Ask the LLM which action to try next during exploration."""
         prompt = EXPLORE_ACTION_PROMPT.format(
@@ -192,6 +211,7 @@ class LLMPlanner:
             low_confidence_actions=", ".join(low_confidence_actions) if low_confidence_actions else "none",
             state_summary=state_summary,
             available_actions=", ".join(available_actions),
+            observation_history=observation_history if observation_history else "none yet",
         )
         messages = [{"role": "user", "content": prompt}]
         return self.provider.complete(messages, ExploreActionResponse)

@@ -301,7 +301,11 @@ class HypothesisAgent(Agent):
             logger.info(f"Phase: EXPLORE — trying untested action {action}")
             return action
 
-        # Ask LLM which action to try next
+        # Build observation history summary for the LLM
+        obs_history = self._format_observation_history()
+
+        # Ask LLM which action to try next — it should reason about
+        # what conditions haven't been tested yet
         logger.info(f"Phase: EXPLORE — asking LLM for next action (step {self._explore_count})")
         response = self.planner.choose_explore_action(
             world_model_summary=self.world_model.get_action_summary(),
@@ -309,8 +313,44 @@ class HypothesisAgent(Agent):
             low_confidence_actions=low_conf,
             state_summary=state.format_for_llm(),
             available_actions=available,
+            observation_history=obs_history,
         )
         return response.next_action
+
+    def _format_observation_history(self) -> str:
+        """Format observation history showing what states each action was tested in."""
+        if not self.world_model.observations:
+            return "No observations yet."
+
+        # Group observations by action
+        by_action: dict[str, list] = {}
+        for obs in self.world_model.observations:
+            by_action.setdefault(obs.action, []).append(obs)
+
+        lines = []
+        for action, observations in sorted(by_action.items()):
+            lines.append(f"\n{action} (tested {len(observations)} time(s)):")
+            for i, obs in enumerate(observations):
+                # Summarize the state the action was tested in
+                movable = [o for o in obs.state_before.objects if o.color == 10]  # heuristic
+                obj_positions = ", ".join(
+                    f"{o.object_id}@({o.row},{o.col})" for o in obs.state_before.objects[:5]
+                )
+                # Summarize what happened
+                changes = []
+                for obj_before in obs.state_before.objects:
+                    obj_after = obs.state_after.get_object(obj_before.object_id)
+                    if obj_after and (obj_before.row != obj_after.row or obj_before.col != obj_after.col):
+                        changes.append(
+                            f"{obj_before.object_id}: ({obj_before.row},{obj_before.col})->({obj_after.row},{obj_after.col})"
+                        )
+                    elif obj_after is None:
+                        changes.append(f"{obj_before.object_id}: disappeared")
+
+                change_text = "; ".join(changes) if changes else "no movement"
+                lines.append(f"  test {i+1}: objects=[{obj_positions}] → {change_text}")
+
+        return "\n".join(lines)
 
     def _do_plan(
         self, state: HGameState, available: list[str], actions_remaining: int
